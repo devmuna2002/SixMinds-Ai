@@ -135,6 +135,23 @@ check('routing', 'plain question stays chat',
   autoConfigureRequest('what is photosynthesis', [], null, 'chat').reason === 'default_chat');
 check('routing', 'image mode generates',
   autoConfigureRequest('a cat astronaut', [], null, 'image').action === 'image_generate');
+check('clarity', 'vague image-mode prompt asks before generating',
+  autoConfigureRequest('make a picture', [], null, 'image').reason === 'image_clarity_ask');
+check('clarity', 'vague attachment edit asks before editing',
+  autoConfigureRequest('fix it', [], { uri: 'file:///x.jpg' }, 'chat').reason === 'image_clarity_ask');
+check('clarity', 'clear image prompt generates immediately',
+  autoConfigureRequest('Design a flier for my bakery', [], null, 'image').action === 'image_generate');
+const askHist = [
+  { role: 'user', text: 'make a picture' },
+  { role: 'assistant', text: "I can help with that. What should I create or change? Tell me the subject or the edit you want, and I'll do it right away." },
+];
+const clarityAnswer = autoConfigureRequest('a bakery flyer', askHist, null, 'chat');
+check('clarity', 'subject answer after ask generates with that subject',
+  clarityAnswer.action === 'image_generate' && clarityAnswer.reason === 'clarity_answer' && /bakery/.test(clarityAnswer.prompt));
+check('clarity', 'question about attached image still answered in chat',
+  autoConfigureRequest('what is in this image?', [], { uri: 'file:///x.jpg' }, 'image').action === 'chat');
+check('clarity', 'dangling +menu flier template asks for subject (image mode)',
+  autoConfigureRequest('Design a 1080x1080 square flier for ', [], null, 'image').reason === 'incomplete_image_ask_subject');
 
 // ---------- Memory extraction / merge / selection ----------
 const memCases = [

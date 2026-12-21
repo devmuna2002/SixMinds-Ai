@@ -290,6 +290,33 @@ export function ChatIcon({ size = 32, animate = false }) {
 // Structured chat renderer matching the screenshots:
 // hollow circle bullets, subtle monospace inline code pills, dark rounded
 // follow-up suggestion pills with curved return arrow, and clean code blocks.
+// Markdown table renderer: header + per-column alignment (left/right/center
+// from the separator row), zebra body rows, clean padded cells.
+function RichTable({ header, aligns, rows, light = false }) {
+  const stripMd = (c) => String(c || '').replace(/\*\*/g, '').replace(/`/g, '').replace(/^\[([^\]]+)\]\([^)]+\)$/, '$1');
+  const alignOf = (ci) => (aligns[ci] === 'center' ? 'center' : aligns[ci] === 'right' ? 'right' : 'left');
+  return (
+    <View style={[rich.tableWrap, light && { backgroundColor: '#f4f4f5' }]}>
+      <View style={[rich.tableRow, rich.tableHeadRow]}>
+        {header.map((c, ci) => (
+          <View key={ci} style={rich.tableCell}>
+            <Text style={[rich.tableHeadText, { textAlign: alignOf(ci) }, light && { color: '#1d4ed8' }]}>{stripMd(c)}</Text>
+          </View>
+        ))}
+      </View>
+      {rows.map((r, ri) => (
+        <View key={ri} style={[rich.tableRow, (ri % 2 === 1) && rich.tableRowAlt]}>
+          {header.map((_, ci) => (
+            <View key={ci} style={rich.tableCell}>
+              <Text style={[rich.tableCellText, { textAlign: alignOf(ci) }, light && { color: '#27272a' }]}>{stripMd(r[ci] || '')}</Text>
+            </View>
+          ))}
+        </View>
+      ))}
+    </View>
+  );
+}
+
 export function RichMessage({ text, onEditCode, onSuggestion, light = false }) {
   const source = String(text || '').replace(/\r\n/g, '\n');
   const blocks = source.split(/```/);
@@ -315,7 +342,28 @@ export function RichMessage({ text, onEditCode, onSuggestion, light = false }) {
 
   const renderPlain = (chunk, chunkIndex) => {
     let suggestionMode = false;
-    return chunk.split('\n').map((line, i) => {
+    const lines = chunk.split('\n');
+    const isTableSep = (s) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(String(s || '')) && String(s || '').includes('-');
+    const splitTableRow = (s) => String(s || '').trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+    const tableAt = (idx) => {
+      if (!(lines[idx] || '').includes('|') || idx + 1 >= lines.length || !isTableSep(lines[idx + 1])) return null;
+      const aligns = splitTableRow(lines[idx + 1]).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : 'left'));
+      const rows = [];
+      for (let j = idx + 2; j < lines.length && lines[j].trim().includes('|') && lines[j].trim(); j++) rows.push(splitTableRow(lines[j]));
+      return { header: splitTableRow(lines[idx]), aligns, rows, end: idx + 1 + rows.length };
+    };
+    const inTable = (idx) => {
+      for (let h = idx - 2; h >= 0; h--) {
+        const tt = tableAt(h);
+        if (tt && idx > h && idx <= tt.end) return true;
+        if (!(lines[h] || '').includes('|')) break;
+      }
+      return false;
+    };
+    return lines.map((line, i) => {
+      const tbl = tableAt(i);
+      if (tbl) return <RichTable key={`${chunkIndex}-${i}`} header={tbl.header} aligns={tbl.aligns} rows={tbl.rows} light={light} />;
+      if (inTable(i)) return null;
       const trimmed = line.trim();
       if (!trimmed) return <View key={`${chunkIndex}-${i}`} style={{ height: 8 }} />;
       if (/^#{1,3}\s+/.test(trimmed)) {
@@ -672,6 +720,13 @@ const rich = StyleSheet.create({
   fileInfo: { flex: 1 },
   fileTitle: { fontSize: 14, fontWeight: '700', color: '#f4f4f5' },
   fileMeta: { fontSize: 10, color: '#9ca3af', letterSpacing: 0.6, marginTop: 2 },
+  tableWrap: { marginVertical: 10, borderRadius: 16, overflow: 'hidden', backgroundColor: '#141416' },
+  tableRow: { flexDirection: 'row' },
+  tableHeadRow: { backgroundColor: 'rgba(59,130,246,0.16)' },
+  tableRowAlt: { backgroundColor: 'rgba(255,255,255,0.04)' },
+  tableCell: { flex: 1, paddingHorizontal: 10, paddingVertical: 9 },
+  tableHeadText: { fontSize: 13, fontWeight: '800', color: '#93c5fd', lineHeight: 18 },
+  tableCellText: { fontSize: 13.5, lineHeight: 19, color: '#e4e4e7' },
 });
 
 const styles = StyleSheet.create({

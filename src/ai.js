@@ -950,12 +950,51 @@ export function evaluateSimpleMath(text) {
   return null;
 }
 
+// ===================== IMAGE CLARITY GATE =====================
+// Before generating/editing anything (in image mode, from the + menu, or
+// with an attachment), make sure we actually know WHAT to create/change.
+// Vague instructions with no subject and no resolvable context ("make a
+// picture", "edit this", "fix it") ask ONE short question instead of
+// burning a generation on a guess. Clear prompts pass straight through.
+export function assessImageClarity(text, history, attachment, prevImg, currentMode) {
+  const t = String(text || '').trim();
+  if (!t) return { needsAsk: false };
+  const wantsImage = currentMode === 'image'
+    || EXPLICIT_IMAGE_GEN_RE.test(t) || SHORT_IMAGE_NOUN_RE.test(t)
+    || PICTURE_FORM_RE.test(t) || isReferentialImageRequest(t) || isDanglingImageRequest(t)
+    || /\b(draw|paint|sketch|illustrate)\s+(a|an|the|me|us)\b/i.test(t)
+    || (!!attachment && !!attachment.uri && IMAGE_EDIT_VERB_RE.test(t));
+  if (!wantsImage) return { needsAsk: false };
+  const stop = new Set('a an the please pls make create generate design draw render produce illustrate paint sketch image picture photo flier flyer poster logo banner icon brochure card something nice good beautiful great cool amazing awesome this that it edit fix change do show give me want need can you just'.split(' '));
+  const words = t.toLowerCase().match(/[a-z0-9]+/g) || [];
+  const substantive = words.filter((w) => !stop.has(w) && !/^\d+$/.test(w));
+  if (substantive.length > 0) return { needsAsk: false };
+  if (prevImg) return { needsAsk: false };
+  if (designContextFromHistory(history)) return { needsAsk: false };
+  return { needsAsk: true, hasAttachment: !!(attachment && attachment.uri) };
+}
+
 export function autoConfigureRequest(text, history, attachment, currentMode) {
   const raw = String(text || '').trim();
   const mode = currentMode || 'chat';
   const prevImg = lastImageMessage(history);
   const format = preferredImageFormat(raw + ' ' + (prevImg ? prevImg.prompt || '' : ''));
   const intentInfo = classifyIntent(raw, history, attachment, mode);
+
+  // 0. CLARITY GATE: image task started (image mode / + menu / attachment)
+  // but nothing concrete to work on yet — confirm the subject/edit first.
+  const clarity = assessImageClarity(raw, history, attachment, prevImg, mode);
+  if (clarity.needsAsk) {
+    return {
+      action: 'chat',
+      prompt: raw,
+      format,
+      askBeforeGenerating: true,
+      hint: `The user started an image task${clarity.hasAttachment ? ' and attached an image' : ''}, but has not said what to create or change yet. Do NOT generate anything and do not guess a subject. Reply briefly: acknowledge what they selected/attached, then ask exactly one short question — "What should I create or change? Tell me the subject or the edit you want, and I'll do it right away." Never ask for date, venue or contact details.`,
+      reason: 'image_clarity_ask',
+      intent: intentInfo,
+    };
+  }
 
   // 1. User attached an image + asked to edit/modify it
   if (attachment && attachment.uri && IMAGE_EDIT_VERB_RE.test(raw)) {
@@ -1079,6 +1118,18 @@ export function autoConfigureRequest(text, history, attachment, currentMode) {
           reason: 'confirmed_image_generation',
         };
       }
+    }
+  }
+
+  // 4c1b. Answer to the clarity question ("What should I create or change?")
+  // — the user replies with just the subject/edit; proceed with it now.
+  if (Array.isArray(history) && history.length > 0 && raw && raw.length <= 80 && !/\?/.test(raw) && !/^(what|why|how|who|when|where)\b/i.test(raw)) {
+    const lastAssistant = [...history].reverse().find((m) => m && m.role === 'assistant' && m.kind !== 'error' && m.text);
+    if (lastAssistant && /what should i (create|change|make|design|generate|draw)/i.test(String(lastAssistant.text))) {
+      if (attachment && attachment.uri && IMAGE_EDIT_VERB_RE.test(raw)) {
+        return { action: 'image_edit', prompt: raw, format, askBeforeGenerating: false, reason: 'clarity_answer_edit' };
+      }
+      return { action: 'image_generate', prompt: raw, format, askBeforeGenerating: false, reason: 'clarity_answer' };
     }
   }
 
