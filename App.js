@@ -375,6 +375,8 @@ function AppShell() {
   const refreshStoredMemories = useCallback(async () => {
     try { setStoredMemories(await Ai.loadMemories()); } catch (e) {}
   }, []);
+  const viewRef = useRef(view);
+  viewRef.current = view;
   // Slide from the left edge to open the side panel (drawer).
   const edgeSwipePan = useRef(
     PanResponder.create({
@@ -386,7 +388,6 @@ function AppShell() {
     })
   ).current;
   const [libDocsOpen, setLibDocsOpen] = useState(false);
-  const [proOpen, setProOpen] = useState(false);
   const [plansReturnView, setPlansReturnView] = useState('home');
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [drawerQuery, setDrawerQuery] = useState('');
@@ -908,7 +909,7 @@ function AppShell() {
         return;
       }
       pushAssistant({ kind: 'error', text: `Error: ${e && e.message ? e.message : 'Something went wrong — try again shortly.'}` });
-      if (e && e.usageLimit) setProOpen(true);
+      if (e && e.usageLimit) openUpgradeSheet('starter');
     };
 
     try {
@@ -1109,7 +1110,7 @@ function AppShell() {
       }));
     } catch (e) {
       pushMessages(activeConv.id, [{ id: uid(), role: 'assistant', kind: 'error', ts: Date.now(), text: `Error: ${e.message}` }]);
-      if (e && e.usageLimit) setProOpen(true);
+      if (e && e.usageLimit) openUpgradeSheet('starter');
     } finally {
       clearBusyFor(activeConv.id);
       refreshMe();
@@ -1439,17 +1440,15 @@ function AppShell() {
       setPlanCatalogErr(e.message || 'Could not load the packages.');
     }
   }, []);
-  useEffect(() => { if (proOpen && !planCatalog) loadPlanCatalog(); }, [proOpen, planCatalog, loadPlanCatalog]);
+  useEffect(() => { if (view === 'plans' && !planCatalog) loadPlanCatalog(); }, [view, planCatalog, loadPlanCatalog]);
 
   const startPaynowUpgrade = async () => {
     if (!user || !Ai.getToken()) {
-      setProOpen(false);
       setAuthNotice('Sign in or create an account to upgrade your plan.');
       setView('auth');
       return;
     }
     if (/@(blubrands|6minds)\.local$/i.test(String(user.email || ''))) {
-      setProOpen(false);
       setAuthTab('register');
       setAuthNotice('Create a free account first so the plan you pay for is saved to your email and never lost.');
       setView('auth');
@@ -1544,13 +1543,16 @@ function AppShell() {
     }
   };
 
+  // Single upgrade screen: every Upgrade tap lands on the Plans page
+  // (plans + checkout in one place — the old duplicate sheet was removed).
   const openUpgradeSheet = (defaultPlan = 'pro') => {
     setPaynowPlan(defaultPlan);
     setPaynowMsg('');
     setPaynowStatus('');
     setPaynowRef('');
     setPaynowInnbucks(null);
-    setProOpen(true);
+    setPlansReturnView(viewRef.current && viewRef.current !== 'plans' ? viewRef.current : 'home');
+    setView('plans');
   };
 
   // ---------- Exact Reference Top Bars ----------
@@ -5186,185 +5188,6 @@ function AppShell() {
         </Modal>
         </>
       )}
-
-        <Modal visible={proOpen} transparent animationType="slide" onRequestClose={() => setProOpen(false)}>
-          <Pressable style={styles.modalBackdrop} onPress={() => setProOpen(false)}>
-            <Pressable
-              style={[
-                styles.proSheet,
-                {
-                  backgroundColor: isLightTheme ? '#f7f7f9' : '#141416',
-                  paddingBottom: 26,
-                  maxHeight: '90%',
-                },
-              ]}
-              onPress={() => {}}
-            >
-              <View style={styles.sheetGrabberWrap}><View style={styles.sheetGrabber} /></View>
-              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
-                  <LixSpark size={22} />
-                  <Text style={[styles.proTitle, { fontSize: 19, color: uiTheme.text }]}>Upgrade</Text>
-                </View>
-                <Pressable onPress={() => setProOpen(false)} style={styles.smallCloseBtn}>
-                  <Ionicons name="close" size={18} color="#ffffff" />
-                </Pressable>
-              </View>
-
-              {!planCatalog && !planCatalogErr ? <ActivityIndicator color={uiTheme.text} style={{ marginVertical: 18 }} /> : null}
-              {planCatalogErr ? (
-                <View style={{ marginVertical: 8 }}>
-                  <Text style={[styles.settingsMsg, { color: uiTheme.sub }]}>{planCatalogErr}</Text>
-                  <Pressable onPress={loadPlanCatalog} style={[styles.ghostBtn, { marginTop: 8 }]}><Text style={styles.ghostBtnTxt}>Try again</Text></Pressable>
-                </View>
-              ) : null}
-
-              <ScrollView
-                style={{ flexShrink: 1 }}
-                contentContainerStyle={{ gap: 12, paddingBottom: 4 }}
-                showsVerticalScrollIndicator
-                keyboardShouldPersistTaps="handled"
-                nestedScrollEnabled
-              >
-                {(planCatalog?.plans || []).map((pl) => {
-                  const isPaid = Number(pl.priceUsd) > 0;
-                  const selected = paynowPlan === pl.id;
-                  const current = usage?.plan === pl.id || (usage?.plan === 'creator' && pl.id === 'pro') || (usage?.plan === 'studio' && pl.id === 'premium');
-                  const badge = current ? 'CURRENT' : pl.id === 'pro' ? 'POPULAR' : pl.id === 'premium' ? 'BEST' : '';
-                  const lim = pl.limits || {};
-                  const limitChipBg = isLightTheme ? '#f0f0f2' : '#252528';
-                  // Stroke-less flat cards — same clean style as the
-                  // "View more & pay" Plans page (no borders, no double frames).
-                  const innerBg = selected && isPaid
-                    ? (isLightTheme ? '#e8f0ff' : '#14203b')
-                    : uiTheme.card;
-                  return (
-                    <Pressable
-                      key={pl.id}
-                      onPress={() => isPaid && setPaynowPlan(pl.id)}
-                      style={{
-                        width: '100%',
-                        borderRadius: 22,
-                      }}
-                    >
-                      <View style={{
-                        borderRadius: 22,
-                        padding: 18,
-                        backgroundColor: innerBg,
-                        gap: 14,
-                      }}>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 11 }}>
-                          <View style={{
-                            width: 44,
-                            height: 44,
-                            borderRadius: 22,
-                            backgroundColor: isLightTheme ? '#e9e9ed' : '#29292d',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                          }}>
-                            <LixSpark size={29} animate={selected || current} />
-                          </View>
-                          <View style={{ flex: 1 }}>
-                            <Text style={{ fontSize: 18, fontWeight: '750', color: uiTheme.text }} numberOfLines={1}>
-                              {pl.name} package
-                            </Text>
-                            <Text style={{ fontSize: 12, color: uiTheme.sub, marginTop: 2 }}>
-                              {current ? 'Your current package' : isPaid ? 'Monthly subscription' : 'Free plan'}
-                            </Text>
-                          </View>
-                          {!!badge && (
-                            <View style={{
-                              paddingHorizontal: 9,
-                              paddingVertical: 5,
-                              borderRadius: 999,
-                              backgroundColor: current ? '#166534' : isLightTheme ? '#e8e8ec' : '#303034',
-                            }}>
-                              <Text style={{
-                                fontSize: 9,
-                                fontWeight: '800',
-                                letterSpacing: 0.45,
-                                color: current ? '#dcfce7' : uiTheme.text,
-                              }}>{badge}</Text>
-                            </View>
-                          )}
-                        </View>
-
-                        <View>
-                          <Text style={{ fontSize: 12, color: uiTheme.sub, marginBottom: 2 }}>Package price</Text>
-                          <Text style={{ fontSize: 36, lineHeight: 42, fontWeight: '800', letterSpacing: -1, color: uiTheme.text }}>
-                            {isPaid ? `$${Number(pl.priceUsd).toFixed(2)}` : '$0'}
-                            {isPaid ? <Text style={{ fontSize: 13, fontWeight: '500', letterSpacing: 0, color: uiTheme.sub }}> / month</Text> : null}
-                          </Text>
-                        </View>
-
-                        <View style={{ flexDirection: 'row', gap: 7 }}>
-                          {[
-                            { label: 'Chat', value: lim.chat },
-                            { label: 'Images', value: lim.image },
-                          ].map((item) => (
-                            <View key={item.label} style={{
-                              flex: 1,
-                              minHeight: 42,
-                              paddingHorizontal: 8,
-                              paddingVertical: 9,
-                              borderRadius: 999,
-                              backgroundColor: limitChipBg,
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}>
-                              <Text style={{ fontSize: 11, fontWeight: '700', color: uiTheme.text }} numberOfLines={1}>
-                                {Number(item.value || 0)} {item.label}
-                              </Text>
-                              <Text style={{ fontSize: 9, color: uiTheme.sub }}>per day</Text>
-                            </View>
-                          ))}
-                        </View>
-
-                        <View style={{
-                          paddingTop: 4,
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                        }}>
-                          <Text style={{ fontSize: 10, letterSpacing: 1.1, fontWeight: '700', color: uiTheme.sub }}>
-                            {current ? 'ACTIVE PACKAGE' : isPaid ? 'BILLED MONTHLY' : 'FREE FOREVER'}
-                          </Text>
-                          <Text style={{ fontSize: 12, fontWeight: '700', color: current ? '#22c55e' : uiTheme.text }}>
-                            {current ? 'Current' : isPaid ? 'Select' : 'Included'}
-                          </Text>
-                        </View>
-                      </View>
-                    </Pressable>
-                  );
-                })}
-              <Pressable
-                onPress={() => {
-                  setPlansReturnView(view || 'home');
-                  setProOpen(false);
-                  setView('plans');
-                }}
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 6,
-                  marginTop: 16,
-                  paddingVertical: 14,
-                  borderRadius: 999,
-                  backgroundColor: isLightTheme ? '#111827' : '#f4f4f5',
-                }}
-              >
-                <Text style={{ fontSize: 15, fontWeight: '700', color: isLightTheme ? '#ffffff' : '#0b0b0d' }}>
-                  View more & pay
-                </Text>
-                <Ionicons name="chevron-forward" size={17} color={isLightTheme ? '#ffffff' : '#0b0b0d'} />
-              </Pressable>
-              </ScrollView>
-            </Pressable>
-          </Pressable>
-        </Modal>
-
-
 
         <Modal visible={!!lightbox} transparent animationType="fade" onRequestClose={() => setLightbox(null)}>
           <View style={styles.lightbox}>
