@@ -1,0 +1,275 @@
+// LIX intelligence evaluation suite.
+// Deterministic engines in src/ai.js (intent, memory, routing, tiers,
+// design style guide) cannot be imported directly under Node because the
+// module imports React Native — so this suite extracts the pure sections
+// from the real source file and exercises them. Model-quality categories
+// (open-ended knowledge/reasoning) require live API calls and are covered
+// by the self-evaluation guard + prompt rules, not fabricated here.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const src = fs.readFileSync(path.join(root, 'src', 'ai.js'), 'utf8');
+const a = src.indexOf('const EXPLICIT_IMAGE_GEN_RE');
+const b = src.indexOf('// ---- request deadlines and cancellation ----');
+const c = src.indexOf('// ---- Signature SixMinds Flier Style Guide');
+const d = src.indexOf('// Download one generated image');
+const f1 = src.indexOf('export function missingFlyerDetails');
+const f2 = src.indexOf('// ---- LIX personality');
+if ([a, b, c, d, f1, f2].some((x) => x < 0)) throw new Error('extraction markers missing in src/ai.js');
+const tmp = path.join(os.tmpdir(), `lix-eval-${process.pid}.mjs`);
+fs.writeFileSync(tmp, src.slice(a, b) + '\n\n' + src.slice(c, d) + '\n\n' + src.slice(f1, f2));
+const M = await import(pathToFileURL(tmp).href);
+fs.unlinkSync(tmp);
+
+const {
+  classifyIntent, autoConfigureRequest, extractMemoriesFromText,
+  mergeMemories, selectRelevantMemories, memoryContextFromList,
+  evaluateReply, pickReasoningTier, applyFlyerStyleGuide, pickFlyerDimensions,
+  extractRequestContext, evaluateSimpleMath,
+} = M;
+
+const suites = {};
+let total = 0;
+let failed = 0;
+function check(suite, name, cond) {
+  total++;
+  suites[suite] = suites[suite] || { pass: 0, total: 0 };
+  suites[suite].total++;
+  if (cond) suites[suite].pass++;
+  else { failed++; console.log(`FAIL [${suite}] ${name}`); }
+}
+
+// ---------- Intent classification (spec categories 1-16) ----------
+const intentCases = [
+  // [text, intent, decision, attachment?]
+  ['Make a promotional flyer for BlueBrands', 'design', 'EXECUTE'],
+  ['Design a 1080x1080 square flier for', 'design', 'ASK'],
+  ['Make a sale flyer for my restaurant', 'design', 'EXECUTE'],
+  ['Design a Sunday service poster with pastor photo', 'design', 'EXECUTE'],
+  ['Design a business card for my shop', 'design', 'EXECUTE'],
+  ['Create a logo for a coffee shop', 'design', 'EXECUTE'],
+  ['Make a brochure for my company', 'design', 'EXECUTE'],
+  ['Create a recruitment poster for drivers', 'design', 'EXECUTE'],
+  ['Design a presentation graphic for investors', 'design', 'EXECUTE'],
+  ['whats the most trending songs in the country right now', 'research', 'RESEARCH'],
+  ['What is the current fuel price in Zimbabwe', 'research', 'RESEARCH'],
+  ['weather today in Harare', 'research', 'RESEARCH'],
+  ['latest news headlines', 'research', 'RESEARCH'],
+  ['debug this python function, stack trace inside', 'coding', 'EXECUTE'],
+  ['fix this JavaScript error in my script', 'coding', 'EXECUTE'],
+  ['write an essay about climate change', 'creation', 'EXECUTE'],
+  ['draft a professional email to a client', 'creation', 'EXECUTE'],
+  ['create an invoice for web design services', 'creation', 'EXECUTE'],
+  ['build a full e-commerce website for my shop', 'project', 'EXECUTE'],
+  ['develop a school management system app', 'project', 'EXECUTE'],
+  ['calculate 15% of 245 * 18', 'mathematics', 'EXECUTE'],
+  ['solve the equation 2x + 5 = 15', 'mathematics', 'EXECUTE'],
+  ['analyse this spreadsheet of sales data', 'data_analysis', 'EXECUTE'],
+  ['best business plan for a bakery', 'business', 'EXECUTE'],
+  ['marketing strategy for my salon', 'business', 'EXECUTE'],
+  ['explain photosynthesis simply', 'education', 'ANSWER'],
+  ['teach me how fractions work', 'education', 'ANSWER'],
+  ['what is the difference between RAM and ROM', 'education', 'ANSWER'],
+  ['who wrote the play Romeo and Juliet', 'question', 'ANSWER'],
+  ['Hi there', 'question', 'ANSWER'],
+  ['analyse this screenshot', 'file_analysis', 'EXECUTE', { uri: 'file:///x.png' }],
+  ['make the sky darker', 'image_edit', 'EXECUTE', { uri: 'file:///x.jpg' }],
+  ['Draw a futuristic city in 2050', 'design', 'EXECUTE'],
+  ['What is artificial intelligence?', 'education', 'ANSWER'],
+  ['Find current laptop prices', 'research', 'RESEARCH'],
+  ['Calculate 18% of 1,250', 'mathematics', 'EXECUTE'],
+  ['Read this PDF and summarise it', 'file_analysis', 'EXECUTE', { uri: 'file:///doc.pdf' }],
+  ['What is in this screenshot?', 'file_analysis', 'EXECUTE', { uri: 'file:///x.png' }],
+  ['Build a complete school system', 'project', 'EXECUTE'],
+  ['Build a school application', 'project', 'EXECUTE'],
+  ['delete all my customer records', 'safety', 'ASK'],
+  ['drop table users from the database', 'safety', 'ASK'],
+  ['Book me a flight', 'task', 'ASK'],
+  ['Send an approved email to my client', 'creation', 'EXECUTE'],
+  ['Teach me Python from zero', 'education', 'ANSWER'],
+];
+for (const [text, wantIntent, wantDecision, att] of intentCases) {
+  const r = classifyIntent(text, [], att || null, 'chat');
+  check('intent', `"${text.slice(0, 42)}" intent=${wantIntent}`, r.intent === wantIntent);
+  check('intent', `"${text.slice(0, 42)}" decision=${wantDecision}`, r.decision === wantDecision);
+}
+
+// ---------- Specialist routing ----------
+const specialistCases = [
+  ['Make a flyer for my bakery', 'designer'],
+  ['trending songs today', 'researcher'],
+  ['debug my python error', 'developer'],
+  ['build a full app with payments', 'planner'],
+  ['calculate the profit margin', 'analyst'],
+  ['explain how vaccines work', 'tutor'],
+  ['write a report about sales', 'writer'],
+  ['best business plan for a salon', 'planner'],
+];
+for (const [text, want] of specialistCases) {
+  check('specialist', `"${text.slice(0, 36)}" -> ${want}`, classifyIntent(text, [], null, 'chat').specialist === want);
+}
+
+// ---------- Request routing (autoConfigureRequest) ----------
+const routeCases = [
+  ['Design a flier for my bakery', [], 'chat', 'image_generate'],
+  ['Design a 1080x1080 square flier for', [], 'image', 'chat'],
+  ['whats the most trending songs in the country right now', [], 'chat', 'chat'],
+  ['make the sky darker', [], 'chat', 'chat'],
+];
+for (const [text, hist, mode, want] of routeCases) {
+  check('routing', `"${text.slice(0, 40)}" -> ${want}`, autoConfigureRequest(text, hist, null, mode).action === want);
+}
+const breadHist = [{ role: 'user', text: 'I need a promotional flyer for BlueBrands Software Development' }];
+check('routing', 'dangling + context generates from context',
+  autoConfigureRequest('Design a 1080x1080 square flier for', breadHist, null, 'chat').action === 'image_generate');
+check('routing', '"make the flier" rebuilt from history',
+  /BlueBrands/.test(autoConfigureRequest('make the flier', breadHist, null, 'chat').prompt));
+check('routing', 'attachment edit detected',
+  autoConfigureRequest('make the sky darker', [], { uri: 'file:///x.jpg' }, 'chat').action === 'image_edit');
+check('routing', 'ambiguous visual asks first',
+  autoConfigureRequest('visualize what 2027 will look like', [], null, 'chat').reason === 'ambiguous_visual_ask_first');
+check('routing', 'plain question stays chat',
+  autoConfigureRequest('what is photosynthesis', [], null, 'chat').reason === 'default_chat');
+check('routing', 'image mode generates',
+  autoConfigureRequest('a cat astronaut', [], null, 'image').action === 'image_generate');
+
+// ---------- Memory extraction / merge / selection ----------
+const memCases = [
+  ["I'm building a property application called Hlala Link", 'Hlala Link'],
+  ['remember that my shop opens at 8am', 'shop opens at 8am'],
+  ['My business is BlueBrands', 'BlueBrands'],
+  ['My name is Tendai Moyo', 'Tendai Moyo'],
+  ['I prefer sky blue branding', 'sky blue branding'],
+  ['I am based in Harare', 'Harare'],
+  ['my phone is +263 77 123 4567', '+263'],
+  ['my email is tendai@example.com', 'tendai@example.com'],
+  ['my project is called School Management System', 'School Management System'],
+];
+for (const [text, needle] of memCases) {
+  check('memory-extract', `"${text.slice(0, 40)}" -> ${needle}`,
+    extractMemoriesFromText(text).some((x) => x.text.includes(needle)));
+}
+check('memory-extract', 'greeting stores nothing', extractMemoriesFromText('hello how are you').length === 0);
+check('memory-extract', 'build verb is not a preference', extractMemoriesFromText('I like building apps').length === 0);
+check('memory-extract', 'plain flier request stores nothing', extractMemoriesFromText('please make a flier for my bakery').length === 0);
+
+const mergedReplace = mergeMemories(
+  [{ kind: 'business', text: "User's business: OldCo" }],
+  [{ kind: 'business', text: "User's business: BlueBrands" }],
+);
+check('memory-merge', 'business correction replaces outdated fact',
+  mergedReplace.length === 1 && /BlueBrands/.test(mergedReplace[0].text) && !/OldCo/.test(mergedReplace[0].text));
+const mergedName = mergeMemories(
+  [{ kind: 'fact', text: "User's name: Old Name" }],
+  [{ kind: 'fact', text: "User's name: Tendai Moyo" }],
+);
+check('memory-merge', 'name correction replaces outdated fact',
+  mergedName.length === 1 && /Tendai/.test(mergedName[0].text));
+const mergedDup = mergeMemories(
+  [{ kind: 'fact', text: 'User shop opens at 8am' }],
+  [{ kind: 'fact', text: 'User shop opens at 8am' }],
+);
+check('memory-merge', 'duplicates deduped', mergedDup.length === 1);
+
+const sampleMem = [
+  { kind: 'project', text: "Project: Hlala Link — I'm building a property application called Hlala Link" },
+  { kind: 'fact', text: 'User shop opens at 8am' },
+  { kind: 'business', text: "User's business: BlueBrands" },
+];
+check('memory-select', 'referential message picks project first',
+  selectRelevantMemories(sampleMem, 'help me improve its dashboard')[0].kind === 'project');
+check('memory-select', 'keyword message picks matching fact first',
+  /shop/.test(selectRelevantMemories(sampleMem, 'when does my shop open')[0].text));
+check('memory-select', 'context string renders chosen memories',
+  /LONG-TERM MEMORY/.test(memoryContextFromList(sampleMem, 'what is my project')) && /Hlala Link/.test(memoryContextFromList(sampleMem, 'its dashboard')));
+
+// ---------- Adaptive reasoning tiers ----------
+check('tier', 'greeting -> fast', pickReasoningTier('hi there', 'chat') === 'fast');
+check('tier', 'translate short -> fast', pickReasoningTier('translate hello to Shona', 'chat') === 'fast');
+check('tier', 'capital question -> fast', pickReasoningTier('what is the capital of Zimbabwe', 'chat') === 'fast');
+check('tier', 'debugging -> deep', pickReasoningTier('debug this complex architecture problem', 'chat') === 'deep');
+check('tier', 'step-by-step build -> deep', pickReasoningTier('build a full app step by step', 'chat') === 'deep');
+check('tier', 'long prompt -> deep', pickReasoningTier('x'.repeat(500), 'chat') === 'deep');
+check('tier', 'think mode -> deep', pickReasoningTier('hi', 'think') === 'deep');
+check('tier', 'ordinary question -> standard', pickReasoningTier('explain photosynthesis simply', 'chat') === 'standard');
+
+// ---------- Self-evaluation guard ----------
+check('eval-guard', 'empty reply flagged', evaluateReply('', 'hello').issues.includes('empty'));
+check('eval-guard', 'whitespace reply flagged', evaluateReply('   ', 'hello').issues.includes('empty'));
+check('eval-guard', 'cannot-generate claim flagged for flier requests',
+  evaluateReply("Sorry, I can't generate images.", 'make a flier').issues.includes('claims_cannot_generate_image'));
+check('eval-guard', 'cannot-generate irrelevant for non-image requests',
+  evaluateReply("Sorry, I can't generate images.", 'give me a recipe').ok === true);
+check('eval-guard', 'robotic disclaimer flagged', evaluateReply('As an AI language model, here is...', 'hi').issues.includes('robotic_disclaimer'));
+check('eval-guard', 'normal reply passes', evaluateReply('Here is your answer.', 'question').ok === true);
+
+// ---------- Design intelligence: sizes, palettes, brand ----------
+const dimCases = [
+  ['square flier for a bakery', 1080, 1080],
+  ['A6 print flier for church', 1050, 1480],
+  ['brochure for my company', 1050, 1480],
+  ['business card for my shop', 1050, 600],
+  ['presentation graphic for investors', 1280, 720],
+];
+for (const [text, w, h] of dimCases) {
+  const dims = pickFlyerDimensions(text);
+  check('design-dims', `"${text.slice(0, 36)}" -> ${w}x${h}`, dims.width === w && dims.height === h);
+}
+function styled(p) { return applyFlyerStyleGuide(p, pickFlyerDimensions(p)); }
+check('design-style', 'bakery flier uses NO-PHOTO mode', styled('flier for my bakery').includes('NO-PHOTO MODE'));
+check('design-style', 'pastor photo flier uses PHOTO mode', styled('Sunday flier with pastor photo').includes('PHOTO MODE:') && !styled('Sunday flier with pastor photo').includes('NO-PHOTO MODE'));
+check('design-style', 'Bluebrands brand identity applied', styled('promotional flyer for BlueBrands').includes('BRAND IDENTITY — BLUEBRANDS') && /sky blue|sky-blue/i.test(styled('promotional flyer for BlueBrands')));
+check('design-style', 'no Bluebrands block for bakery', !styled('flier for my bakery').includes('BRAND IDENTITY — BLUEBRANDS'));
+check('design-style', 'business flier gets BUSINESS STYLE', styled('corporate conference flyer for my agency').includes('BUSINESS STYLE'));
+check('design-style', 'church flier gets EVENT STYLE + Sunday palette', styled('Sunday service flier with pastor photo').includes('EVENT STYLE') && styled('Sunday service flier with pastor photo').includes('Sunday/worship palette'));
+check('design-style', 'restaurant sale gets Retail palette', styled('restaurant sale promo flier').includes('Retail palette'));
+check('design-style', 'topic fidelity anti-church rule present', styled('business flyer for my agency').includes('ZERO religious elements'));
+check('design-style', 'soft strokes rule present', /NO heavy black outlines/.test(styled('business flyer for my agency')));
+check('design-style', 'density cap present', /MAXIMUM four information elements/.test(styled('business flyer for my agency')));
+check('design-style', 'non-flyer prompt untouched', applyFlyerStyleGuide('what is photosynthesis', { width: 768, height: 768 }) === 'what is photosynthesis');
+
+// ---------- Guide examples: context extraction, verified math, safety, brand memory ----------
+const guideHist = [{ role: 'user', text: 'My company is BlueBrands. We offer Software Development and Graphic Design. Our main colour is sky blue.' }];
+const guideIntent = classifyIntent('Create a website for my company', guideHist, null, 'chat');
+const guideCtx = extractRequestContext('Create a website for my company', guideHist, guideIntent);
+check('guide-context', 'company extracted from history without re-asking', guideCtx.company === 'BlueBrands');
+check('guide-context', 'brand colour extracted', /sky/i.test(guideCtx.brandColor || ''));
+check('guide-context', 'services extracted', guideCtx.services.includes('Software Development') && guideCtx.services.includes('Graphic Design'));
+check('guide-context', 'decision EXECUTE_WITH knowledge (EXECUTE)', guideCtx.decision === 'EXECUTE');
+
+const calc1 = evaluateSimpleMath('Calculate 17% of $850');
+check('verified-math', '17% of $850 = $144.50 (self-correction example)', calc1 && calc1.result === 144.5 && calc1.formatted === '$144.50');
+const calc2 = evaluateSimpleMath('Calculate 18% of 1,250');
+check('verified-math', '18% of 1,250 = 225 (commas handled)', calc2 && calc2.result === 225);
+const calc3 = evaluateSimpleMath('What is 245 * 18?');
+check('verified-math', '245 * 18 = 4410', calc3 && calc3.result === 4410 && calc3.formatted === '4410');
+check('verified-math', 'non-math text returns null', evaluateSimpleMath('hello there') === null);
+check('verified-math', 'math routing injects verified result',
+  /144\.50/.test((autoConfigureRequest('Calculate 17% of $850', [], null, 'chat').hint || '')));
+
+const safetyRoute = autoConfigureRequest('Delete all my customer records', [], null, 'chat');
+check('safety', 'destructive request routed to confirmation', safetyRoute.reason === 'safety_confirmation');
+check('safety', 'confirmation hint present', /explicit confirmation/i.test(safetyRoute.hint || ''));
+
+const brandPrompt = 'Design another company flyer\nKnown user brand/business context: User\'s business: BlueBrands; main colour is sky blue';
+const brandStyled = applyFlyerStyleGuide(brandPrompt, pickFlyerDimensions(brandPrompt));
+check('brand-memory', 'stored Bluebrands identity reapplied to later flyer', brandStyled.includes('BRAND IDENTITY — BLUEBRANDS'));
+check('brand-memory', 'brand hex profile present (#38BDF8)', brandStyled.includes('#38BDF8'));
+check('brand-memory', '"remember my company is BlueBrands" captured',
+  extractMemoriesFromText('Remember that my company is called BlueBrands and our main colour is sky blue').some((x) => x.text.includes('BlueBrands')));
+
+// ---------- Report (quality scoring over deterministic engines) ----------
+console.log('\n===== LIX INTELLIGENCE EVALUATION =====');
+let scoreSum = 0;
+for (const [name, s] of Object.entries(suites)) {
+  const pct = Math.round((s.pass / s.total) * 100);
+  scoreSum += pct;
+  console.log(`${name.padEnd(16)} ${s.pass}/${s.total} (${pct}%)`);
+}
+const overall = Math.round((total - failed) / total * 100);
+console.log(`TOTAL            ${total - failed}/${total} (${overall}%)`);
+console.log(failed === 0 ? '\nALL EVALUATION TESTS PASSED' : `\n${failed} TEST(S) FAILED`);
+process.exit(failed ? 1 : 0);

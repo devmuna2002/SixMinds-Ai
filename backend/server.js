@@ -1,0 +1,1507 @@
+import dotenv from 'dotenv';
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import { rateLimit } from 'express-rate-limit';
+import bcrypt from 'bcryptjs';
+import Database from 'better-sqlite3';
+import { randomBytes, randomUUID, createHash, createCipheriv, createDecipheriv, timingSafeEqual } from 'node:crypto';
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.join(__dirname, '.env') });
+dotenv.config({ path: path.join(__dirname, '..', '.env'), override: false });
+const app = express();
+const PORT = Number(process.env.PORT || 3001);
+const HOST = process.env.HOST || '0.0.0.0';
+const POLLINATIONS_BASE = 'https://gen.pollinations.ai';
+const cleanKey = (v) => {
+  const s = String(v || '').trim();
+  if (!s || /replace_with|your[-_]|placeholder/i.test(s)) return '';
+  return s;
+};
+const POLLINATIONS_KEY = cleanKey(process.env.POLLINATIONS_API_KEY);
+const OPENAI_BASE = String(process.env.OPENAI_BASE_URL || 'https://api.openai.com').trim();
+const OPENAI_KEY = cleanKey(process.env.OPENAI_API_KEY);
+const LUNA_MODEL = process.env.LUNA_MODEL || 'gpt-6-luna';
+const OPENAI_IMAGE_MODEL = process.env.OPENAI_IMAGE_MODEL || 'gpt-image-2';
+const PRIMARY_AI_PROVIDER = (process.env.PRIMARY_AI_PROVIDER || (OPENAI_KEY ? 'openai' : 'pollinations')).toLowerCase();
+const GLOBAL_BUDGET_USD = Number(process.env.AI_GLOBAL_BUDGET_USD || 5.0);
+let runtimeKillSwitch = String(process.env.AI_KILL_SWITCH || 'false').toLowerCase() === 'true';
+const ADMIN_API_KEY = process.env.ADMIN_API_KEY || '';
+const ADMIN_EMAILS = new Set(String(process.env.ADMIN_EMAILS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+
+// GPT-6 Luna published standard rates (USD per 1M tokens)
+const TOKEN_PRICING_PER_M = {
+  input: Number(process.env.LUNA_INPUT_PRICE_PER_M || 0.10),
+  cachedInput: Number(process.env.LUNA_CACHED_INPUT_PRICE_PER_M || 0.01),
+  output: Number(process.env.LUNA_OUTPUT_PRICE_PER_M || 0.50),
+};
+const BUDGET_ALERT_THRESHOLDS = [50, 75, 90, 100];
+const DB_FILE = path.resolve(process.env.DB_FILE || path.join(__dirname, 'data', 'lix.sqlite'));
+const DB_DIR = path.dirname(DB_FILE);
+fs.mkdirSync(DB_DIR, { recursive: true });
+
+if (!OPENAI_KEY && !POLLINATIONS_KEY) {
+  console.warn(`[SixMinds] Neither OPENAI_API_KEY nor POLLINATIONS_API_KEY is configured. Add one to ${path.join(__dirname, '.env')} and restart. AI endpoints will return 503.`);
+} else if (!OPENAI_KEY) {
+  console.warn('[SixMinds] OPENAI_API_KEY is not set; text requests will fall back to Pollinations until GPT-6 Luna is configured.');
+}
+
+const db = new Database(DB_FILE);
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+db.exec(`
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  plan TEXT NOT NULL DEFAULT 'starter',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('chat','image','video')),
+  count INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(user_id, day, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_usage_user_day ON usage(user_id, day);
+CREATE TABLE IF NOT EXISTS user_connectors (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  encrypted_tokens TEXT,
+  server_url TEXT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(user_id, provider)
+);
+CREATE TABLE IF NOT EXISTS connector_oauth_states (
+  state TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  code_verifier TEXT,
+  expires_at TEXT NOT NULL
+);
+`);
+
+try { db.exec('ALTER TABLE connector_oauth_states ADD COLUMN code_verifier TEXT'); } catch {}
+try { db.exec('ALTER TABLE users ADD COLUMN avatar_data TEXT'); } catch {}
+try { db.exec('ALTER TABLE users ADD COLUMN plan_expires_at TEXT'); } catch {}
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS paynow_orders (
+  reference TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  plan TEXT NOT NULL,
+  amount_usd REAL NOT NULL,
+  method TEXT NOT NULL,
+  phone TEXT,
+  email TEXT NOT NULL,
+  poll_url TEXT,
+  redirect_url TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_paynow_user ON paynow_orders(user_id);
+CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS notebooks (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_notebooks_user ON notebooks(user_id);
+
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT 'New session',
+  messages_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  schedule_label TEXT NOT NULL DEFAULT 'Daily · 09:00',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_user ON scheduled_tasks(user_id);
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  theme_pref TEXT NOT NULL DEFAULT 'Midnight Blue',
+  notifications_enabled INTEGER NOT NULL DEFAULT 1,
+  custom_persona TEXT NOT NULL DEFAULT '',
+  avatar_color TEXT NOT NULL DEFAULT '#1f3b8f',
+  avatar_uri TEXT,
+  default_task_mode TEXT NOT NULL DEFAULT 'ideas',
+  auto_speak_replies INTEGER NOT NULL DEFAULT 0,
+  speech_rate REAL NOT NULL DEFAULT 1.0,
+  media_aspect TEXT NOT NULL DEFAULT 'Square (1:1)',
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS library_items (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('doc','style','media')),
+  title TEXT NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_library_user ON library_items(user_id);
+CREATE TABLE IF NOT EXISTS token_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id TEXT NOT NULL,
+  user_id INTEGER,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  feature TEXT NOT NULL DEFAULT 'chat',
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'ok',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_user_date ON token_ledger(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_ledger_created ON token_ledger(created_at);
+CREATE TABLE IF NOT EXISTS budget_alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  threshold_pct INTEGER NOT NULL,
+  spent_usd REAL NOT NULL,
+  budget_usd REAL NOT NULL,
+  month_key TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(month_key, threshold_pct)
+);
+`);
+try { db.exec('ALTER TABLE paynow_orders ADD COLUMN applied INTEGER NOT NULL DEFAULT 0'); } catch {}
+try { db.exec('ALTER TABLE paynow_orders ADD COLUMN last_polled_at INTEGER NOT NULL DEFAULT 0'); } catch {}
+try { db.exec('ALTER TABLE paynow_orders ADD COLUMN paynow_reference TEXT'); } catch {}
+// One-time: 'starter' used to be the column default, so every sign-up was silently on a paid tier. Nobody could
+// have paid for Starter (no payment path existed), so move those accounts onto Free.
+if (!db.prepare("SELECT 1 FROM app_meta WHERE key='free_default_migrated'").get()) {
+  db.prepare("UPDATE users SET plan='free' WHERE plan='starter'").run();
+  db.prepare("INSERT INTO app_meta(key,value) VALUES('free_default_migrated','1')").run();
+}
+
+
+const PLAN_LIMITS = {
+  free: {
+    chat: Number(process.env.FREE_CHAT_LIMIT || 20),
+    image: Number(process.env.FREE_IMAGE_LIMIT || 3),
+    video: Number(process.env.FREE_VIDEO_LIMIT || 0),
+    monthlyInputTokens: Number(process.env.FREE_MONTHLY_INPUT_TOKENS || 300_000),
+    monthlyOutputTokens: Number(process.env.FREE_MONTHLY_OUTPUT_TOKENS || 60_000),
+    maxOutputTokensPerRequest: Number(process.env.FREE_MAX_OUTPUT_TOKENS || 1_024),
+  },
+  starter: {
+    chat: Number(process.env.STARTER_CHAT_LIMIT || 60),
+    image: Number(process.env.STARTER_IMAGE_LIMIT || 10),
+    video: Number(process.env.STARTER_VIDEO_LIMIT || 1),
+    monthlyInputTokens: Number(process.env.STARTER_MONTHLY_INPUT_TOKENS || 2_000_000),
+    monthlyOutputTokens: Number(process.env.STARTER_MONTHLY_OUTPUT_TOKENS || 500_000),
+    maxOutputTokensPerRequest: Number(process.env.STARTER_MAX_OUTPUT_TOKENS || 2_048),
+  },
+  pro: {
+    chat: Number(process.env.PRO_CHAT_LIMIT || 250),
+    image: Number(process.env.PRO_IMAGE_LIMIT || 50),
+    video: Number(process.env.PRO_VIDEO_LIMIT || 10),
+    monthlyInputTokens: Number(process.env.PRO_MONTHLY_INPUT_TOKENS || 8_000_000),
+    monthlyOutputTokens: Number(process.env.PRO_MONTHLY_OUTPUT_TOKENS || 2_000_000),
+    maxOutputTokensPerRequest: Number(process.env.PRO_MAX_OUTPUT_TOKENS || 4_096),
+  },
+  premium: {
+    chat: Number(process.env.PREMIUM_CHAT_LIMIT || 600),
+    image: Number(process.env.PREMIUM_IMAGE_LIMIT || 150),
+    video: Number(process.env.PREMIUM_VIDEO_LIMIT || 40),
+    monthlyInputTokens: Number(process.env.PREMIUM_MONTHLY_INPUT_TOKENS || 20_000_000),
+    monthlyOutputTokens: Number(process.env.PREMIUM_MONTHLY_OUTPUT_TOKENS || 5_000_000),
+    maxOutputTokensPerRequest: Number(process.env.PREMIUM_MAX_OUTPUT_TOKENS || 8_192),
+  },
+  // Legacy aliases so existing SQLite rows keep working cleanly
+  creator: {
+    chat: Number(process.env.CREATOR_CHAT_LIMIT || 250),
+    image: Number(process.env.CREATOR_IMAGE_LIMIT || 50),
+    video: Number(process.env.CREATOR_VIDEO_LIMIT || 10),
+    monthlyInputTokens: Number(process.env.PRO_MONTHLY_INPUT_TOKENS || 8_000_000),
+    monthlyOutputTokens: Number(process.env.PRO_MONTHLY_OUTPUT_TOKENS || 2_000_000),
+    maxOutputTokensPerRequest: Number(process.env.PRO_MAX_OUTPUT_TOKENS || 4_096),
+  },
+  studio: {
+    chat: Number(process.env.STUDIO_CHAT_LIMIT || 600),
+    image: Number(process.env.STUDIO_IMAGE_LIMIT || 150),
+    video: Number(process.env.STUDIO_VIDEO_LIMIT || 40),
+    monthlyInputTokens: Number(process.env.PREMIUM_MONTHLY_INPUT_TOKENS || 20_000_000),
+    monthlyOutputTokens: Number(process.env.PREMIUM_MONTHLY_OUTPUT_TOKENS || 5_000_000),
+    maxOutputTokensPerRequest: Number(process.env.PREMIUM_MAX_OUTPUT_TOKENS || 8_192),
+  },
+};
+const PLAN_LABELS = { free: 'Free', starter: 'Starter', pro: 'Pro', premium: 'Premium', creator: 'Pro', studio: 'Premium' };
+// A paid plan lapses back to Free once plan_expires_at passes (no expiry = granted manually, never lapses).
+function effectivePlan(user) {
+  const plan = PLAN_LIMITS[user.plan] ? user.plan : 'free';
+  if (plan !== 'free' && user.plan_expires_at && Date.parse(user.plan_expires_at) <= Date.now()) return 'free';
+  return plan;
+}
+const PLAN_CATALOG = [
+  {
+    id: 'free',
+    name: 'Free',
+    priceUsd: 0,
+    annualPriceUsd: 0,
+    period: 'forever',
+    badge: 'Free',
+    features: ['10 standard messages / day', 'Basic Bluebrands AI access', '300K in / 60K out tokens per month', 'Limited file analysis'],
+  },
+  {
+    id: 'starter',
+    name: 'Starter',
+    priceUsd: 4.99,
+    annualPriceUsd: 49.90,
+    period: 'month',
+    badge: 'Entry',
+    features: ['2M input / 500K output tokens per month', 'Coding and debugging', 'File and document analysis', 'Usage dashboard'],
+  },
+  {
+    id: 'pro',
+    name: 'Pro',
+    priceUsd: 9.99,
+    annualPriceUsd: 99.90,
+    period: 'month',
+    badge: 'Recommended',
+    features: ['8M input / 2M output tokens per month', 'Advanced coding workflows', 'Larger file-analysis allowance', 'Connected integrations'],
+  },
+  {
+    id: 'premium',
+    name: 'Premium',
+    priceUsd: 19.99,
+    annualPriceUsd: 199.90,
+    period: 'month',
+    badge: 'Power Users',
+    features: ['20M input / 5M output tokens per month', 'Advanced project workflows', 'Expanded creative credits', 'Priority support'],
+  },
+];
+const currentMonthKey = () => new Date().toISOString().slice(0, 7);
+const calculateTokenCostUsd = ({ inputTokens = 0, cachedInputTokens = 0, outputTokens = 0 }) => {
+  const billableInput = Math.max(0, Number(inputTokens) - Number(cachedInputTokens));
+  const cached = Math.max(0, Number(cachedInputTokens));
+  const output = Math.max(0, Number(outputTokens));
+  const cost =
+    (billableInput / 1_000_000) * TOKEN_PRICING_PER_M.input +
+    (cached / 1_000_000) * TOKEN_PRICING_PER_M.cachedInput +
+    (output / 1_000_000) * TOKEN_PRICING_PER_M.output;
+  return Number(cost.toFixed(6));
+};
+function getMonthlySpendUsd(monthKey = currentMonthKey()) {
+  const row = db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS total FROM token_ledger WHERE substr(created_at, 1, 7) = ?`).get(monthKey);
+  return Number((row?.total || 0).toFixed(6));
+}
+function getUserMonthlyTokens(userId, monthKey = currentMonthKey()) {
+  const row = db.prepare(`
+    SELECT
+      COALESCE(SUM(input_tokens), 0) AS inputTokens,
+      COALESCE(SUM(cached_input_tokens), 0) AS cachedInputTokens,
+      COALESCE(SUM(output_tokens), 0) AS outputTokens,
+      COALESCE(SUM(cost_usd), 0) AS costUsd
+    FROM token_ledger
+    WHERE user_id = ? AND substr(created_at, 1, 7) = ?
+  `).get(userId, monthKey);
+  return {
+    inputTokens: Number(row?.inputTokens || 0),
+    cachedInputTokens: Number(row?.cachedInputTokens || 0),
+    outputTokens: Number(row?.outputTokens || 0),
+    costUsd: Number((row?.costUsd || 0).toFixed(6)),
+  };
+}
+function checkAndRecordBudgetAlerts(monthKey = currentMonthKey()) {
+  if (GLOBAL_BUDGET_USD <= 0) return [];
+  const spent = getMonthlySpendUsd(monthKey);
+  const pct = (spent / GLOBAL_BUDGET_USD) * 100;
+  const triggered = [];
+  for (const threshold of BUDGET_ALERT_THRESHOLDS) {
+    if (pct >= threshold) {
+      const info = db.prepare(`INSERT OR IGNORE INTO budget_alerts(threshold_pct, spent_usd, budget_usd, month_key) VALUES(?,?,?,?)`)
+        .run(threshold, spent, GLOBAL_BUDGET_USD, monthKey);
+      if (info.changes > 0) {
+        console.warn(`[SixMinds Budget Alert] Reached ${threshold}% of $${GLOBAL_BUDGET_USD.toFixed(2)} monthly budget ($${spent.toFixed(4)} spent).`);
+        triggered.push(threshold);
+      }
+    }
+  }
+  return triggered;
+}
+function recordTokenUsage({ requestId, userId, provider, model, feature = 'chat', inputTokens = 0, cachedInputTokens = 0, outputTokens = 0, status = 'ok' }) {
+  const costUsd = calculateTokenCostUsd({ inputTokens, cachedInputTokens, outputTokens });
+  db.prepare(`
+    INSERT INTO token_ledger(request_id, user_id, provider, model, feature, input_tokens, cached_input_tokens, output_tokens, cost_usd, status)
+    VALUES(?,?,?,?,?,?,?,?,?,?)
+  `).run(requestId || randomUUID(), userId || null, provider, model, feature, inputTokens, cachedInputTokens, outputTokens, costUsd, status);
+  checkAndRecordBudgetAlerts();
+  return costUsd;
+}
+function requireAdmin(req, res, next) {
+  const keyHeader = req.get('X-Admin-Key') || '';
+  if (ADMIN_API_KEY && keyHeader && keyHeader === ADMIN_API_KEY) return next();
+  return auth(req, res, () => {
+    const email = String(req.user?.email || '').toLowerCase();
+    if (ADMIN_EMAILS.size > 0 && ADMIN_EMAILS.has(email)) return next();
+    return res.status(403).json({ error: 'Administrator access required.' });
+  });
+}
+const hashToken = (token) => createHash('sha256').update(token).digest('hex');
+const today = () => new Date().toISOString().slice(0, 10);
+const safeUser = (u) => ({ id: u.id, name: u.name, email: u.email, plan: effectivePlan(u), planExpiresAt: effectivePlan(u) === 'free' ? null : (u.plan_expires_at || null), avatarData: u.avatar_data || null, createdAt: u.created_at });
+
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  const reqId = req.get('X-Request-Id') || randomUUID();
+  req.requestId = reqId;
+  res.set('X-Request-Id', reqId);
+  next();
+});
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+app.use(cors({ origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',').map(s => s.trim()) : true, exposedHeaders: ['X-Usage-Limit','X-Auth-Required','Retry-After','X-Request-Id'] }));
+app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '25mb' }));
+app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false }));
+app.use('/api/ai', rateLimit({ windowMs: 60 * 1000, limit: Number(process.env.AI_RATE_LIMIT_PER_MINUTE || 30), standardHeaders: true, legacyHeaders: false }));
+
+function auth(req, res, next) {
+  const raw = req.get('X-Auth-Token');
+  if (!raw) return res.status(401).set('X-Auth-Required','1').json({ error: 'Sign in is required.' });
+  const row = db.prepare(`SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at > ?`).get(hashToken(raw), new Date().toISOString());
+  if (!row) return res.status(401).set('X-Auth-Required','1').json({ error: 'Session expired. Please sign in again.' });
+  req.user = row;
+  next();
+}
+function usageCounts(userId) {
+  const rows = db.prepare('SELECT kind, count FROM usage WHERE user_id=? AND day=?').all(userId, today());
+  return Object.fromEntries(['chat','image','video'].map(k => [k, rows.find(r => r.kind === k)?.count || 0]));
+}
+function usagePayload(user) {
+  const plan = effectivePlan(user);
+  const used = usageCounts(user.id);
+  const limits = PLAN_LIMITS[plan];
+  const pct = (u, l) => (l > 0 ? Math.min(100, Math.round((u / l) * 100)) : 100);
+  const percent = {
+    chat: pct(used.chat, limits.chat),
+    image: pct(used.image, limits.image),
+    video: pct(used.video, limits.video),
+  };
+  const remainingPercent = {
+    chat: Math.max(0, 100 - percent.chat),
+    image: Math.max(0, 100 - percent.image),
+    video: Math.max(0, 100 - percent.video),
+  };
+  const monthlyTokens = getUserMonthlyTokens(user.id);
+  const monthlyLimits = {
+    inputTokens: limits.monthlyInputTokens,
+    outputTokens: limits.monthlyOutputTokens,
+    maxOutputTokensPerRequest: limits.maxOutputTokensPerRequest,
+  };
+  return { plan, planLabel: PLAN_LABELS[plan], planExpiresAt: plan === 'free' ? null : (user.plan_expires_at || null), used, limits, percent, remainingPercent, monthlyTokens, monthlyLimits };
+}
+function reserveUsage(user, kind) {
+  const plan = effectivePlan(user);
+  const limit = PLAN_LIMITS[plan][kind];
+  const current = usageCounts(user.id)[kind] || 0;
+  if (current >= limit) return { ok: false, limit, planLabel: PLAN_LABELS[plan] };
+  db.prepare(`INSERT INTO usage(user_id,day,kind,count) VALUES(?,?,?,1)
+    ON CONFLICT(user_id,day,kind) DO UPDATE SET count=count+1`).run(user.id, today(), kind);
+  return { ok: true };
+}
+function requireConfiguredKey(res, { isImage = false } = {}) {
+  if (OPENAI_KEY || POLLINATIONS_KEY) return true;
+  res.status(503).json({ error: isImage
+    ? 'Image generation is not configured yet. Add OPENAI_API_KEY (or POLLINATIONS_API_KEY) to backend/.env and restart the server.'
+    : 'AI provider is not configured. Add OPENAI_API_KEY to backend/.env and restart the server.' });
+  return false;
+}
+function checkSpendingGuards(user, res) {
+  if (runtimeKillSwitch) {
+    res.status(503).json({ error: 'AI requests are temporarily paused by administrator spending controls.' });
+    return false;
+  }
+  const spent = getMonthlySpendUsd();
+  if (GLOBAL_BUDGET_USD > 0 && spent >= GLOBAL_BUDGET_USD) {
+    checkAndRecordBudgetAlerts();
+    res.status(503).json({ error: 'Platform monthly AI budget limit reached. Please contact support.' });
+    return false;
+  }
+  const plan = effectivePlan(user);
+  const limits = PLAN_LIMITS[plan];
+  const monthly = getUserMonthlyTokens(user.id);
+  if (monthly.inputTokens >= limits.monthlyInputTokens || monthly.outputTokens >= limits.monthlyOutputTokens) {
+    res.status(429).set('X-Usage-Limit', '1').json({
+      error: 'Monthly token allowance reached. Upgrade your plan or purchase additional credits.',
+      planLabel: PLAN_LABELS[plan],
+      monthlyTokens: monthly,
+      monthlyLimits: { inputTokens: limits.monthlyInputTokens, outputTokens: limits.monthlyOutputTokens },
+    });
+    return false;
+  }
+  return true;
+}
+function safeUpstreamPath(raw) {
+  let p = String(raw || '');
+  if (!p.startsWith('/')) p = '/' + p;
+  if (/^\/v1\/chat\/completions(?:\?|$)/.test(p)) return p;
+  if (/^\/v1\/images\/edits(?:\?|$)/.test(p)) return p;
+  if (/^\/v1\/models(?:\?|$)/.test(p)) return p;
+  if (/^\/image\//.test(p)) return p;
+  if (/^\/openai(?:\?|$)/.test(p)) return p;
+  throw Object.assign(new Error('Unsupported AI endpoint.'), { status: 400 });
+}
+function providerHeaders(req, apiKey) {
+  const headers = { Authorization: `Bearer ${apiKey}` };
+  const contentType = req.get('content-type');
+  if (contentType) headers['Content-Type'] = contentType;
+  const accept = req.get('accept');
+  if (accept) headers.Accept = accept;
+  return headers;
+}
+function parseUsageFromPayload(rawText) {
+  try {
+    const data = JSON.parse(rawText);
+    const u = data?.usage;
+    if (!u) return null;
+    return {
+      inputTokens: Number(u.prompt_tokens || u.input_tokens || 0),
+      cachedInputTokens: Number(u.prompt_tokens_details?.cached_tokens || u.input_tokens_details?.cached_tokens || 0),
+      outputTokens: Number(u.completion_tokens || u.output_tokens || 0),
+    };
+  } catch { return null; }
+}
+function estimateTokensFromText(text) {
+  return Math.max(1, Math.ceil(String(text || '').length / 4));
+}
+async function proxyAI(req, res, { target = 'gen', path: requestedPath } = {}) {
+  let upstreamPath;
+  try { upstreamPath = safeUpstreamPath(requestedPath); }
+  catch (e) { return res.status(e.status || 400).json({ error: e.message, requestId: req.requestId }); }
+  const isImage = (req.method === 'GET' && upstreamPath.startsWith('/image/')) || upstreamPath.startsWith('/v1/images/');
+  if (!requireConfiguredKey(res, { isImage })) return;
+  if (!checkSpendingGuards(req.user, res)) return;
+
+  if (isImage && req.method === 'GET' && upstreamPath.startsWith('/image/') && OPENAI_KEY) {
+    const quota = reserveUsage(req.user, 'image');
+    if (!quota.ok) {
+      return res.status(429).set('X-Usage-Limit', '1').json({ error: 'Daily image limit reached.', limit: quota.limit, planLabel: quota.planLabel, requestId: req.requestId });
+    }
+    const rawPromptPart = upstreamPath.slice('/image/'.length).split('?')[0];
+    const prompt = decodeURIComponent(rawPromptPart || '').trim();
+    const qs = new URL(upstreamPath, 'http://localhost').searchParams;
+    const fmt = qs.get('format') === 'png' ? 'png' : 'jpeg';
+    const w = Number(qs.get('width') || 1024);
+    const h = Number(qs.get('height') || 1024);
+    const size = h > w ? '1024x1536' : w > h ? '1536x1024' : '1024x1024';
+    const refund = () => db.prepare('UPDATE usage SET count=MAX(0,count-1) WHERE user_id=? AND day=? AND kind=?').run(req.user.id, today(), 'image');
+
+    const tryOpenAIImage = async (payload) => fetch(new URL('/v1/images/generations', OPENAI_BASE), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${OPENAI_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(90000),
+    });
+
+    try {
+      let imgRes = await tryOpenAIImage({ model: OPENAI_IMAGE_MODEL, prompt, size, output_format: fmt });
+      if (!imgRes.ok && imgRes.status === 400) {
+        const firstErr = await imgRes.text().catch(() => '');
+        console.warn('[SixMinds image] retrying without output_format:', firstErr.slice(0, 300));
+        // Older configured models (e.g. retired gpt-image-1) 400 with "model
+        // does not exist" — fall back to gpt-image-2, which this key can use.
+        const retryModel = OPENAI_IMAGE_MODEL === 'gpt-image-2' ? OPENAI_IMAGE_MODEL : 'gpt-image-2';
+        imgRes = await tryOpenAIImage({ model: retryModel, prompt, size: '1024x1024' });
+      }
+      if (!imgRes.ok) {
+        const errTxt = await imgRes.text().catch(() => '');
+        console.error(`[SixMinds image] OpenAI ${imgRes.status} (${OPENAI_IMAGE_MODEL}):`, errTxt.slice(0, 400));
+        if (!POLLINATIONS_KEY) {
+          refund();
+          let msg = 'Image generation failed.';
+          try { const j = JSON.parse(errTxt); msg = j?.error?.message || j?.error || msg; } catch {}
+          return res.status(imgRes.status).json({ error: msg, requestId: req.requestId });
+        }
+        // Refund before falling through to Pollinations fallback below
+        refund();
+      } else {
+        const data = await imgRes.json();
+        const item = data?.data?.[0] || {};
+        if (item.b64_json) {
+          const buf = Buffer.from(item.b64_json, 'base64');
+          res.set('Content-Type', fmt === 'png' ? 'image/png' : 'image/jpeg');
+          return res.send(buf);
+        }
+        if (item.url) {
+          const dl = await fetch(item.url, { signal: AbortSignal.timeout(30000) });
+          if (dl.ok) {
+            const buf = Buffer.from(await dl.arrayBuffer());
+            res.set('Content-Type', dl.headers.get('content-type') || (fmt === 'png' ? 'image/png' : 'image/jpeg'));
+            return res.send(buf);
+          }
+        }
+        console.error('[SixMinds image] OpenAI returned no b64_json or url');
+        if (!POLLINATIONS_KEY) {
+          refund();
+          return res.status(502).json({ error: 'No image data returned.', requestId: req.requestId });
+        }
+        refund();
+      }
+    } catch (e) {
+      console.error('[SixMinds image] OpenAI error:', e.message);
+      refund();
+      if (!POLLINATIONS_KEY) {
+        return res.status(502).json({ error: `Image generation failed: ${e.message}`, requestId: req.requestId });
+      }
+    }
+  }
+  const useOpenAI = !isImage && (PRIMARY_AI_PROVIDER === 'openai' || !!OPENAI_KEY) && !!OPENAI_KEY;
+  const apiKey = useOpenAI ? OPENAI_KEY : POLLINATIONS_KEY;
+  const baseUrl = useOpenAI ? OPENAI_BASE : POLLINATIONS_BASE;
+  const providerName = useOpenAI ? 'openai' : 'pollinations';
+
+  if (target === 'text' || upstreamPath.startsWith('/openai')) {
+    upstreamPath = '/v1/chat/completions';
+  }
+  const kind = isImage ? 'image' : 'chat';
+  const quota = reserveUsage(req.user, kind);
+  if (!quota.ok) {
+    return res.status(429).set('X-Usage-Limit', '1').json({
+      error: `Daily ${kind} limit reached.`,
+      limit: quota.limit,
+      planLabel: quota.planLabel,
+      requestId: req.requestId,
+    });
+  }
+
+  const plan = effectivePlan(req.user);
+  const maxOutCap = PLAN_LIMITS[plan].maxOutputTokensPerRequest || 1024;
+  let requestBody = req.body ? { ...req.body } : {};
+  let activeModel = useOpenAI ? LUNA_MODEL : String(requestBody.model || LUNA_MODEL);
+
+  if (!isImage && req.method === 'POST') {
+    // Enforce server-side model ID & output-token ceiling (never trust client overrides)
+    if (useOpenAI) {
+      requestBody.model = LUNA_MODEL;
+      activeModel = LUNA_MODEL;
+      const requestedMax = Number(requestBody.max_completion_tokens || requestBody.max_tokens || maxOutCap);
+      requestBody.max_completion_tokens = Math.min(Math.max(1, requestedMax), maxOutCap);
+      delete requestBody.max_tokens;
+      if (requestBody.stream && !requestBody.stream_options) {
+        requestBody.stream_options = { include_usage: true };
+      }
+    } else {
+      if (!requestBody.model || requestBody.model === 'openai-fast') requestBody.model = LUNA_MODEL;
+      const requestedMax = Number(requestBody.max_tokens || maxOutCap);
+      requestBody.max_tokens = Math.min(Math.max(1, requestedMax), maxOutCap);
+      activeModel = String(requestBody.model || LUNA_MODEL);
+    }
+  }
+
+  const approxInputTokens = !isImage ? estimateTokensFromText(JSON.stringify(requestBody.messages || '')) : 0;
+  const url = new URL(upstreamPath, baseUrl);
+  const controller = new AbortController();
+  const timeoutMs = isImage ? Number(process.env.IMAGE_TIMEOUT_MS || 90000) : Number(process.env.CHAT_TIMEOUT_MS || 90000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  req.on('aborted', () => controller.abort());
+
+  try {
+    const init = { method: req.method, headers: providerHeaders(req, apiKey), signal: controller.signal };
+    if (req.method !== 'GET' && req.method !== 'HEAD') init.body = JSON.stringify(requestBody);
+    const upstream = await fetch(url, init);
+    if (!upstream.ok) {
+      db.prepare('UPDATE usage SET count=MAX(0,count-1) WHERE user_id=? AND day=? AND kind=?').run(req.user.id, today(), kind);
+    }
+    res.status(upstream.status);
+    const passthrough = ['content-type','cache-control','retry-after','x-request-id'];
+    for (const h of passthrough) { const v = upstream.headers.get(h); if (v) res.set(h, v); }
+
+    let capturedText = '';
+    if (upstream.body) {
+      const reader = upstream.body.getReader();
+      const decoder = new TextDecoder();
+      res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!isImage && capturedText.length < 200_000) capturedText += decoder.decode(value, { stream: true });
+        if (!res.write(Buffer.from(value))) await new Promise(resolve => res.once('drain', resolve));
+      }
+    }
+    res.end();
+
+    if (!isImage) {
+      const parsed = parseUsageFromPayload(capturedText);
+      const usage = parsed || {
+        inputTokens: approxInputTokens,
+        cachedInputTokens: 0,
+        outputTokens: estimateTokensFromText(capturedText),
+      };
+      recordTokenUsage({
+        requestId: req.requestId,
+        userId: req.user.id,
+        provider: providerName,
+        model: activeModel,
+        feature: String(req.get('X-SixMinds-Feature') || 'chat'),
+        inputTokens: usage.inputTokens,
+        cachedInputTokens: usage.cachedInputTokens,
+        outputTokens: usage.outputTokens,
+        status: upstream.ok ? 'ok' : `http_${upstream.status}`,
+      });
+    }
+  } catch (error) {
+    if (!res.headersSent) {
+      const timedOut = error.name === 'AbortError';
+      res.status(timedOut ? 504 : 502).json({
+        error: timedOut ? 'The AI provider timed out. Please retry.' : 'Could not connect to the AI provider.',
+        requestId: req.requestId,
+      });
+    } else {
+      res.end();
+    }
+  } finally { clearTimeout(timer); }
+}
+
+app.get('/health', (_req, res) => {
+  const spent = getMonthlySpendUsd();
+  res.json({
+    ok: true,
+    service: '6minds-api',
+    time: new Date().toISOString(),
+    primaryProvider: OPENAI_KEY ? 'openai' : (POLLINATIONS_KEY ? 'pollinations' : 'none'),
+    lunaConfigured: !!OPENAI_KEY,
+    lunaModel: LUNA_MODEL,
+    providerConfigured: !!(OPENAI_KEY || POLLINATIONS_KEY),
+    killSwitchActive: runtimeKillSwitch,
+    budgetStatus: GLOBAL_BUDGET_USD > 0 ? (spent >= GLOBAL_BUDGET_USD ? 'exhausted' : 'ok') : 'unbounded',
+  });
+});
+app.get('/api/usage', (req, res) => {
+  const raw = req.get('X-Auth-Token');
+  if (!raw) return res.status(401).set('X-Auth-Required','1').json({ error: 'Sign in required.' });
+  const user = db.prepare('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?').get(hashToken(raw), new Date().toISOString());
+  if (!user) return res.status(401).set('X-Auth-Required','1').json({ error: 'Session expired.' });
+  res.json(usagePayload(user));
+});
+// ---- Website fetch: pull real text from a user-referenced site so the AI
+// uses actual details (dates, venue, contacts) instead of inventing them ----
+function assertPublicHttpUrl(u) {
+  if (!['http:', 'https:'].includes(u.protocol)) throw new Error('Only http(s) URLs can be fetched.');
+  if (u.username || u.password) throw new Error('URLs with embedded credentials are not allowed.');
+  const h = u.hostname.toLowerCase();
+  if (h === 'localhost' || h.endsWith('.local') || h === '::1' || h === '[::1]') throw new Error('Local addresses cannot be fetched.');
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
+    const [a, b] = h.split('.').map(Number);
+    if (a === 127 || a === 10 || a === 0 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) throw new Error('Private IP addresses cannot be fetched.');
+  }
+  return u;
+}
+function normalizeSiteUrl(raw) {
+  let s = String(raw || '').trim();
+  if (!s) throw new Error('Missing URL.');
+  if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
+  return assertPublicHttpUrl(new URL(s));
+}
+function htmlToText(html) {
+  let s = String(html || '');
+  const title = ((s.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
+    .trim();
+  s = s
+    .replace(/<(script|style|noscript|svg|head)[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<!--[\sS]*?-->/g, ' ')
+    .replace(/<\/(p|div|li|h[1-6]|tr|section|article|header|footer)>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n\s*\n+/g, '\n')
+    .trim();
+  return { title, text: s };
+}
+app.post('/api/site-info', auth, async (req, res) => {
+  const rawUrls = Array.isArray(req.body?.urls) ? req.body.urls : (req.body?.url ? [req.body.url] : []);
+  const urls = [];
+  for (const r of rawUrls.slice(0, 3)) {
+    try { urls.push(normalizeSiteUrl(r)); } catch (e) { /* skip invalid candidates */ }
+  }
+  if (!urls.length) return res.status(400).json({ error: 'Provide a valid http(s) URL to fetch.' });
+  const results = [];
+  for (const u of urls) {
+    try {
+      const r = await fetch(u, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(15000),
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SixMindsBot/1.0)', Accept: 'text/html,application/xhtml+xml,text/plain;q=0.8' },
+      });
+      assertPublicHttpUrl(new URL(r.url));
+      if (!r.ok) { results.push({ url: u.href, error: `HTTP ${r.status}` }); continue; }
+      let buf;
+      if (r.body && typeof r.body.getReader === 'function') {
+        const reader = r.body.getReader();
+        const chunks = [];
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(Buffer.from(value));
+          total += value.length;
+          if (total > 1000000) { reader.cancel().catch(() => {}); break; }
+        }
+        buf = Buffer.concat(chunks);
+      } else {
+        buf = Buffer.from(await r.arrayBuffer());
+      }
+      const { title, text } = htmlToText(buf.toString('utf8'));
+      results.push({ url: u.href, finalUrl: r.url, title, text: text.slice(0, 8000), truncated: text.length > 8000 });
+    } catch (e) {
+      results.push({ url: u.href, error: e.message });
+    }
+  }
+  res.json({ results });
+});
+
+app.post('/api/auth/register', async (req, res) => {
+  const name = String(req.body?.name || '').trim().slice(0, 80);
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  if (name.length < 2 || !/^\S+@\S+\.\S+$/.test(email) || password.length < 8) return res.status(400).json({ error: 'Enter a name, valid email and password of at least 8 characters.' });
+  try {
+    const hash = await bcrypt.hash(password, 12);
+    const info = db.prepare("INSERT INTO users(name,email,password_hash,plan) VALUES(?,?,?,'free')").run(name,email,hash);
+    const user = db.prepare('SELECT * FROM users WHERE id=?').get(info.lastInsertRowid);
+    const token = randomBytes(32).toString('hex');
+    const expires = new Date(Date.now() + 30 * 86400000).toISOString();
+    db.prepare('INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)').run(hashToken(token),user.id,expires);
+    res.status(201).json({ token, user: safeUser(user), usage: usagePayload(user) });
+  } catch (e) {
+    if (String(e.code).includes('SQLITE_CONSTRAINT_UNIQUE')) return res.status(409).json({ error: 'An account with this email already exists.' });
+    console.error('[register]', e.message); res.status(500).json({ error: 'Could not create account.' });
+  }
+});
+app.post('/api/auth/login', async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  const user = db.prepare('SELECT * FROM users WHERE email=?').get(email);
+  if (!user || !(await bcrypt.compare(password,user.password_hash))) return res.status(401).json({ error: 'Incorrect email or password.' });
+  const token = randomBytes(32).toString('hex');
+  const expires = new Date(Date.now() + 30 * 86400000).toISOString();
+  db.prepare('INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)').run(hashToken(token),user.id,expires);
+  res.json({ token, user: safeUser(user), usage: usagePayload(user) });
+});
+app.get('/api/auth/me', auth, (req,res) => res.json({ user: safeUser(req.user), usage: usagePayload(req.user) }));
+app.post('/api/auth/logout', auth, (req,res) => { db.prepare('DELETE FROM sessions WHERE token_hash=?').run(hashToken(req.get('X-Auth-Token'))); res.json({ ok:true }); });
+// Third-party OAuth connectors. Register each provider's OAuth application in its developer console,
+// then configure its client ID/secret and callback URL in the backend environment.
+const CONNECTOR_CATALOG = [
+  { id:'figma', name:'Figma', icon:'color-palette', env:'FIGMA', authUrl:'https://www.figma.com/oauth', tokenUrl:'https://api.figma.com/v1/oauth/token', scopes:'file_read' },
+  { id:'canva', name:'Canva', icon:'brush', env:'CANVA', authUrl:'https://www.canva.com/api/oauth/authorize', tokenUrl:'https://api.canva.com/rest/v1/oauth/token', scopes:'design:content:read design:content:write design:meta:read' },
+  { id:'google-drive', name:'Google Drive', icon:'logo-google', env:'GOOGLE', authUrl:'https://accounts.google.com/o/oauth2/v2/auth', tokenUrl:'https://oauth2.googleapis.com/token', scopes:'openid email https://www.googleapis.com/auth/drive.readonly' },
+  { id:'github', name:'GitHub', icon:'logo-github', env:'GITHUB', authUrl:'https://github.com/login/oauth/authorize', tokenUrl:'https://github.com/login/oauth/access_token', scopes:'repo read:user' },
+  { id:'notion', name:'Notion', icon:'document-text', env:'NOTION', authUrl:'https://api.notion.com/v1/oauth/authorize', tokenUrl:'https://api.notion.com/v1/oauth/token', scopes:'' },
+  { id:'slack', name:'Slack', icon:'chatbubbles', env:'SLACK', authUrl:'https://slack.com/oauth/v2/authorize', tokenUrl:'https://slack.com/api/oauth.v2.access', scopes:'channels:read chat:write users:read' },
+  { id:'microsoft', name:'Microsoft 365', icon:'logo-microsoft', env:'MICROSOFT', authUrl:'https://login.microsoftonline.com/common/oauth2/v2.0/authorize', tokenUrl:'https://login.microsoftonline.com/common/oauth2/v2.0/token', scopes:'openid profile offline_access Files.Read' },
+  { id:'linear', name:'Linear', icon:'git-branch', env:'LINEAR', authUrl:'https://linear.app/oauth/authorize', tokenUrl:'https://api.linear.app/oauth/token', scopes:'read write' },
+  { id:'dropbox', name:'Dropbox', icon:'cloud', env:'DROPBOX', authUrl:'https://www.dropbox.com/oauth2/authorize', tokenUrl:'https://api.dropbox.com/oauth2/token', scopes:'files.metadata.read files.content.read' },
+  { id:'asana', name:'Asana', icon:'checkmark-done', env:'ASANA', authUrl:'https://app.asana.com/-/oauth_authorize', tokenUrl:'https://app.asana.com/-/oauth_token', scopes:'default' },
+];
+const connectorKey = () => {
+  const raw = process.env.CONNECTOR_ENCRYPTION_KEY || '';
+  if (!/^[a-f0-9]{64}$/i.test(raw)) throw new Error('Set CONNECTOR_ENCRYPTION_KEY to a random 32-byte hex value.');
+  return Buffer.from(raw, 'hex');
+};
+function encryptConnectorTokens(value) {
+  const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', connectorKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()]);
+  return [iv.toString('hex'), cipher.getAuthTag().toString('hex'), encrypted.toString('hex')].join(':');
+}
+function connectorConfig(c) {
+  const prefix = c.env;
+  const clientId = process.env[`${prefix}_CLIENT_ID`];
+  const clientSecret = process.env[`${prefix}_CLIENT_SECRET`];
+  const redirectUri = process.env.CONNECTOR_REDIRECT_URI || `${process.env.PUBLIC_BASE_URL || ''}/api/connectors/oauth/callback`;
+  return { clientId, clientSecret, redirectUri, configured: !!(clientId && clientSecret && process.env.PUBLIC_BASE_URL && process.env.CONNECTOR_ENCRYPTION_KEY) };
+}
+app.get('/api/connectors', auth, (req,res) => {
+  const rows = db.prepare('SELECT provider FROM user_connectors WHERE user_id=?').all(req.user.id);
+  const connected = new Set(rows.map(r => r.provider));
+  const custom = db.prepare('SELECT provider,display_name,server_url FROM user_connectors WHERE user_id=? AND provider LIKE \'custom:%\'').all(req.user.id);
+  res.json({ connectors: [
+    ...CONNECTOR_CATALOG.map(c => ({ ...c, configured: connectorConfig(c).configured, connected: connected.has(c.id), type:'oauth' })),
+    ...custom.map(c => ({ id:c.provider, name:c.display_name, type: c.server_url ? 'custom' : 'credentials', connected:true, configured:true, serverUrl:c.server_url || undefined }))
+  ] });
+});
+app.post('/api/connectors/:provider/connect', auth, (req,res) => {
+  const c = CONNECTOR_CATALOG.find(x => x.id === req.params.provider);
+  if (!c) return res.status(404).json({ error:'Unknown connector.' });
+  const cfg = connectorConfig(c);
+  if (!cfg.configured) return res.status(503).json({ error:`${c.name} is not configured yet. Add ${c.env}_CLIENT_ID, ${c.env}_CLIENT_SECRET, PUBLIC_BASE_URL and CONNECTOR_ENCRYPTION_KEY to the backend.` });
+  const state = randomBytes(24).toString('hex');
+  const codeVerifier = randomBytes(32).toString('base64url');
+  const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
+  db.prepare('INSERT INTO connector_oauth_states(state,user_id,provider,code_verifier,expires_at) VALUES(?,?,?,?,?)').run(state,req.user.id,c.id,codeVerifier,new Date(Date.now()+10*60*1000).toISOString());
+  const url = new URL(c.authUrl);
+  url.searchParams.set('client_id',cfg.clientId); url.searchParams.set('redirect_uri',cfg.redirectUri);
+  url.searchParams.set('response_type','code'); url.searchParams.set('state',state);
+  url.searchParams.set('code_challenge',codeChallenge); url.searchParams.set('code_challenge_method','S256');
+  if (c.scopes) url.searchParams.set('scope',c.scopes);
+  if (c.id === 'google-drive') { url.searchParams.set('access_type','offline'); url.searchParams.set('prompt','consent'); }
+  if (c.id === 'notion') url.searchParams.set('owner','user');
+  res.json({ authorizeUrl:url.toString() });
+});
+app.get('/api/connectors/oauth/callback', async (req,res) => {
+  const { code,state,error } = req.query;
+  const pending = db.prepare('SELECT * FROM connector_oauth_states WHERE state=? AND expires_at>?').get(String(state||''),new Date().toISOString());
+  if (!pending) return res.status(400).send('This connection request expired. Return to LIX and try again.');
+  db.prepare('DELETE FROM connector_oauth_states WHERE state=?').run(pending.state);
+  if (error || !code) return res.redirect('lix://connector-auth?status=cancelled');
+  const c = CONNECTOR_CATALOG.find(x => x.id === pending.provider); const cfg = connectorConfig(c);
+  try {
+    const body = new URLSearchParams({ grant_type:'authorization_code', code:String(code), redirect_uri:cfg.redirectUri, client_id:cfg.clientId, client_secret:cfg.clientSecret, code_verifier:pending.code_verifier || '' });
+    const tokenResponse = await fetch(c.tokenUrl,{ method:'POST', headers:{ 'Content-Type':'application/x-www-form-urlencoded', Accept:'application/json', ...(c.id==='github'?{'User-Agent':'LIX-AI'}:{}) }, body, signal:AbortSignal.timeout(20000) });
+    const raw = await tokenResponse.json();
+    if (!tokenResponse.ok || raw.error || !raw.access_token) throw new Error(raw.error_description || raw.error || 'Token exchange failed.');
+    const encrypted = encryptConnectorTokens(raw);
+    db.prepare(`INSERT INTO user_connectors(user_id,provider,display_name,encrypted_tokens) VALUES(?,?,?,?) ON CONFLICT(user_id,provider) DO UPDATE SET encrypted_tokens=excluded.encrypted_tokens,display_name=excluded.display_name`).run(pending.user_id,c.id,c.name,encrypted);
+    res.redirect('lix://connector-auth?status=success');
+  } catch (e) { console.error('[connector oauth]',c.id,e.message); res.redirect('lix://connector-auth?status=error'); }
+});
+app.delete('/api/connectors/:provider', auth, (req,res) => {
+  const id = String(req.params.provider);
+  db.prepare('DELETE FROM user_connectors WHERE user_id=? AND provider=?').run(req.user.id,id);
+  res.json({ ok:true });
+});
+app.post('/api/connectors/:provider/credentials', auth, (req, res) => {
+  const provider = String(req.params.provider || '').trim().toLowerCase().replace(/[^a-z0-9:_-]/g, '').slice(0, 64);
+  if (!provider) return res.status(400).json({ error: 'Invalid connector provider.' });
+  const displayName = String(req.body?.displayName || provider).trim().slice(0, 80);
+  const account = String(req.body?.account || '').trim().slice(0, 160);
+  const secret = String(req.body?.secret || '').trim().slice(0, 512);
+  if (!account || secret.length < 4) {
+    return res.status(400).json({ error: 'Enter your account email/username and a valid access token, API key, or app password.' });
+  }
+  const hasEncKey = /^[0-9a-f]{64}$/i.test(process.env.CONNECTOR_ENCRYPTION_KEY || '');
+  if (!hasEncKey) {
+    return res.status(503).json({
+      error: 'Secure credential storage requires CONNECTOR_ENCRYPTION_KEY (64 hex chars) in backend/.env. Restart the backend after adding it.',
+    });
+  }
+  const payload = { method: 'credentials', account, secret, linkedAt: new Date().toISOString() };
+  const encrypted = encryptConnectorTokens(payload);
+  db.prepare(`
+    INSERT INTO user_connectors(user_id, provider, display_name, encrypted_tokens)
+    VALUES(?,?,?,?)
+    ON CONFLICT(user_id, provider) DO UPDATE SET display_name=excluded.display_name, encrypted_tokens=excluded.encrypted_tokens
+  `).run(req.user.id, provider, displayName, encrypted);
+  res.json({ ok: true, provider, displayName, account, connected: true });
+});
+app.post('/api/connectors/custom', auth, (req,res) => {
+  const name = String(req.body?.name||'').trim().slice(0,80); const url = String(req.body?.url||'').trim();
+  let parsed; try { parsed = new URL(url); } catch {}
+  if (name.length < 2 || !parsed || parsed.protocol !== 'https:' || parsed.username || parsed.password) return res.status(400).json({ error:'Enter a name and a valid HTTPS server URL.' });
+  const id = `custom:${createHash('sha256').update(url).digest('hex').slice(0,24)}`;
+  db.prepare('INSERT INTO user_connectors(user_id,provider,display_name,server_url) VALUES(?,?,?,?) ON CONFLICT(user_id,provider) DO UPDATE SET display_name=excluded.display_name,server_url=excluded.server_url').run(req.user.id,id,name,url);
+  res.status(201).json({ ok:true,id });
+});
+
+
+// ---------- Paynow Zimbabwe upgrade packages ----------
+// Paid status is only ever taken from a hash-verified message that Paynow itself sent
+// (webhook, then confirmed by polling Paynow) — never from the app or an unsigned request.
+const PAYNOW_INTEGRATION_ID = String(process.env.PAYNOW_INTEGRATION_ID || '').trim();
+const PAYNOW_INTEGRATION_KEY = String(process.env.PAYNOW_INTEGRATION_KEY || '').trim();
+const PAYNOW_RETURN_URL = process.env.PAYNOW_RETURN_URL || `http://localhost:${PORT}/api/payments/paynow/return`;
+const PAYNOW_RESULT_URL = process.env.PAYNOW_RESULT_URL || `http://localhost:${PORT}/api/payments/paynow/webhook`;
+const PAYNOW_PLAN_DAYS = Number(process.env.PAYNOW_PLAN_DAYS || 30);
+const paynowReady = () => !!PAYNOW_INTEGRATION_ID && !!PAYNOW_INTEGRATION_KEY && !/^your_/i.test(PAYNOW_INTEGRATION_ID) && !/^your_/i.test(PAYNOW_INTEGRATION_KEY);
+const PAID_STATUSES = new Set(['paid', 'awaiting delivery', 'delivered']);
+const FAILED_STATUSES = new Set(['cancelled', 'refunded', 'disputed', 'error', 'amount mismatch']);
+const MOBILE_METHODS = ['ecocash', 'onemoney', 'innbucks'];
+const WEB_METHODS = ['card', 'zimswitch'];
+// Older app builds send creator/studio; they map onto the catalog tiers and are charged the catalog price.
+const LEGACY_PLAN_IDS = { creator: 'pro', studio: 'premium' };
+const PLAN_RANK = { free: 0, starter: 1, pro: 2, creator: 2, premium: 3, studio: 3 };
+const isGuestEmail = (email) => /@(blubrands|6minds)\.local$/i.test(String(email || ''));
+const escapeHtml = (v) => String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// SHA-512 over the raw values in message order + Integration Key, upper-case hex (Paynow "Generating Hash").
+function paynowHash(values, integrationKey) {
+  const str = values.map(v => String(v ?? '')).join('') + integrationKey;
+  return createHash('sha512').update(str, 'utf8').digest('hex').toUpperCase();
+}
+// "a=1&b=x%20y" -> [['a','1'],['b','x y']] — order is kept because the hash depends on it.
+function parsePaynowPairs(text) {
+  const dec = (s) => { try { return decodeURIComponent(String(s).replace(/\+/g, ' ')); } catch { return String(s); } };
+  const pairs = [];
+  for (const part of String(text || '').trim().split('&')) {
+    if (!part) continue;
+    const i = part.indexOf('=');
+    pairs.push([dec(i < 0 ? part : part.slice(0, i)).toLowerCase(), i < 0 ? '' : dec(part.slice(i + 1))]);
+  }
+  return pairs;
+}
+function paynowHashValid(pairs) {
+  const given = pairs.find(([k]) => k === 'hash');
+  if (!given || !PAYNOW_INTEGRATION_KEY) return false;
+  const expected = Buffer.from(paynowHash(pairs.filter(([k]) => k !== 'hash').map(([, v]) => v), PAYNOW_INTEGRATION_KEY));
+  const actual = Buffer.from(String(given[1]).toUpperCase());
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
+function assertPaynowUrl(raw) {
+  let u;
+  try { u = new URL(String(raw)); } catch { throw new Error('Invalid Paynow URL.'); }
+  if (u.protocol !== 'https:' || !(u.hostname === 'paynow.co.zw' || u.hostname.endsWith('.paynow.co.zw'))) throw new Error('Refusing to call a non-Paynow URL.');
+  return u.toString();
+}
+// Current status straight from Paynow: an empty POST to the poll URL, reply hash-verified.
+async function paynowPoll(pollUrl) {
+  const r = await fetch(assertPaynowUrl(pollUrl), { method: 'POST', signal: AbortSignal.timeout(20000) });
+  const pairs = parsePaynowPairs(await r.text());
+  const m = Object.fromEntries(pairs);
+  if (!pairs.length || String(m.status || '').toLowerCase() === 'error') throw new Error(`Paynow status check failed${m.error ? ': ' + m.error : ''}`);
+  if (!paynowHashValid(pairs)) throw new Error('Paynow status failed the security check.');
+  return m; // { reference, paynowreference, amount, status, pollurl, hash }
+}
+function normalizeZwPhone(raw) {
+  let p = String(raw || '').replace(/[\s\-()]/g, '');
+  if (p.startsWith('+263')) p = '0' + p.slice(4); else if (p.startsWith('263')) p = '0' + p.slice(3);
+  return /^07\d{8}$/.test(p) ? p : null;
+}
+const orderState = (o) => (o.applied ? 'paid' : FAILED_STATUSES.has(String(o.status).toLowerCase()) ? 'failed' : 'pending');
+
+// Idempotent: records Paynow's status and, the first time a verified "paid" arrives, activates / extends the plan.
+const settlePaynowOrder = db.transaction((reference, statusText, paynowRef, amountText) => {
+  const order = db.prepare('SELECT * FROM paynow_orders WHERE reference=?').get(reference);
+  if (!order) return null;
+  let status = String(statusText || order.status).toLowerCase();
+  const paid = PAID_STATUSES.has(status);
+  if (paid && !order.applied && amountText != null && Math.abs(Number(amountText) - Number(order.amount_usd)) > 0.001) {
+    console.error(`[paynow] amount mismatch on ${reference}: expected ${order.amount_usd}, Paynow says ${amountText}`);
+    status = 'amount mismatch';
+  }
+  db.prepare('UPDATE paynow_orders SET status=?, paynow_reference=COALESCE(?,paynow_reference), updated_at=CURRENT_TIMESTAMP WHERE reference=?').run(status, paynowRef || null, reference);
+  if (!PAID_STATUSES.has(status) || order.applied) return db.prepare('SELECT * FROM paynow_orders WHERE reference=?').get(reference);
+  const user = db.prepare('SELECT * FROM users WHERE id=?').get(order.user_id);
+  const target = LEGACY_PLAN_IDS[order.plan] || order.plan;
+  if (user && PLAN_LIMITS[target]) {
+    const current = effectivePlan(user);
+    if (current !== 'free' && current !== target && (PLAN_RANK[current] || 0) > (PLAN_RANK[target] || 0)) {
+      console.error(`[paynow] ${reference} is paid but the user already has a higher active plan (${current}); needs manual review.`);
+    } else {
+      const now = Date.now();
+      const stillActive = current === target && user.plan_expires_at && Date.parse(user.plan_expires_at) > now;
+      const from = stillActive ? Date.parse(user.plan_expires_at) : now; // renewing the same plan adds time on top
+      db.prepare('UPDATE users SET plan=?, plan_expires_at=? WHERE id=?').run(target, new Date(from + PAYNOW_PLAN_DAYS * 86400000).toISOString(), user.id);
+      db.prepare('UPDATE paynow_orders SET applied=1 WHERE reference=?').run(reference);
+    }
+  }
+  return db.prepare('SELECT * FROM paynow_orders WHERE reference=?').get(reference);
+});
+
+const paynowInitiateLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false });
+
+app.get('/api/plans', (_req, res) => {
+  res.json({
+    plans: PLAN_CATALOG.map(pl => { const { video, ...limits } = PLAN_LIMITS[pl.id] || {}; return { ...pl, limits }; }),
+    paynowConfigured: paynowReady(),
+    planDays: PAYNOW_PLAN_DAYS,
+    methods: [...MOBILE_METHODS, ...WEB_METHODS],
+  });
+});
+
+app.post('/api/payments/paynow/initiate', auth, paynowInitiateLimiter, async (req, res) => {
+  const rawPlan = String(req.body?.plan || '').toLowerCase();
+  const planId = LEGACY_PLAN_IDS[rawPlan] || rawPlan;
+  const method = String(req.body?.method || 'ecocash').toLowerCase();
+  const pkg = PLAN_CATALOG.find(p => p.id === planId && p.priceUsd > 0);
+  if (!pkg) return res.status(400).json({ error: 'Select a valid paid package.' });
+  if (![...MOBILE_METHODS, ...WEB_METHODS].includes(method)) return res.status(400).json({ error: 'Unsupported payment method.' });
+  const isMobileMoney = MOBILE_METHODS.includes(method);
+  let phone = null;
+  if (isMobileMoney) {
+    phone = normalizeZwPhone(req.body?.phone);
+    if (!phone) return res.status(400).json({ error: 'Enter a valid Zimbabwe mobile number (e.g. 0771234567).' });
+  }
+  if (isGuestEmail(req.user.email)) {
+    return res.status(400).json({ code: 'ACCOUNT_REQUIRED', error: 'Create a free account first, so the plan you pay for is saved to your email and never lost.' });
+  }
+  const current = effectivePlan(req.user);
+  if (current !== 'free' && current !== pkg.id && (PLAN_RANK[current] || 0) >= (PLAN_RANK[pkg.id] || 0)) {
+    return res.status(400).json({ error: `You already have an active ${PLAN_LABELS[current] || current} plan.` });
+  }
+  if (!paynowReady()) {
+    return res.status(503).json({ error: 'Checkout is not configured on the server yet.', paynowConfigured: false });
+  }
+  const reference = `6M-${pkg.id.toUpperCase()}-${Date.now()}-${randomBytes(3).toString('hex').toUpperCase()}`;
+  try {
+    // One ordered list: the hash is computed over these values in this order, and they are posted in the same order.
+    const pairs = [
+      ['id', PAYNOW_INTEGRATION_ID],
+      ['reference', reference],
+      ['amount', pkg.priceUsd.toFixed(2)],
+      ['additionalinfo', `SixMinds ${pkg.name} - ${PAYNOW_PLAN_DAYS} days`],
+      ['returnurl', PAYNOW_RETURN_URL],
+      ['resulturl', PAYNOW_RESULT_URL],
+      // While the Paynow integration is in test mode, Paynow only accepts the merchant's own email here.
+      ['authemail', process.env.PAYNOW_AUTH_EMAIL || req.user.email],
+    ];
+    if (isMobileMoney) pairs.push(['phone', phone], ['method', method]);
+    pairs.push(['status', 'Message']);
+    pairs.push(['hash', paynowHash(pairs.map(([, v]) => v), PAYNOW_INTEGRATION_KEY)]);
+    const r = await fetch(
+      isMobileMoney ? 'https://www.paynow.co.zw/interface/remotetransaction' : 'https://www.paynow.co.zw/interface/initiatetransaction',
+      { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(pairs), signal: AbortSignal.timeout(25000) },
+    );
+    const replyPairs = parsePaynowPairs(await r.text());
+    const parsed = Object.fromEntries(replyPairs);
+    if (String(parsed.status || '').toLowerCase() !== 'ok') {
+      console.error('[paynow initiate]', reference, parsed.error || 'no error text');
+      return res.status(400).json({ error: 'Could not start checkout right now. Please check your details and try again.', ...(process.env.PAYNOW_DEBUG === '1' ? { detail: parsed.error } : {}) });
+    }
+    if (!paynowHashValid(replyPairs) || !parsed.pollurl) {
+      console.error('[paynow initiate]', reference, 'reply failed the security check');
+      return res.status(502).json({ error: 'Payment service returned an unexpected response. Please try again.' });
+    }
+    const pollUrl = assertPaynowUrl(parsed.pollurl);
+    db.prepare(`INSERT INTO paynow_orders(reference,user_id,plan,amount_usd,method,phone,email,poll_url,redirect_url,paynow_reference,status)
+      VALUES(?,?,?,?,?,?,?,?,?,?,'pending')`).run(reference, req.user.id, pkg.id, pkg.priceUsd, method, phone, req.user.email, pollUrl, parsed.browserurl || null, parsed.paynowreference || null);
+    res.status(201).json({
+      reference,
+      plan: pkg.id,
+      planLabel: pkg.name,
+      amountUsd: pkg.priceUsd,
+      method,
+      status: 'pending',
+      redirectUrl: parsed.browserurl || null,
+      instructions: parsed.instructions || (isMobileMoney ? `Check ${phone} and enter your PIN to approve $${pkg.priceUsd.toFixed(2)}.` : 'Complete your payment in the browser, then come back to SixMinds.'),
+      innbucks: method === 'innbucks' && parsed.authorizationcode
+        ? { code: parsed.authorizationcode, expires: parsed.authorizationexpires || null, deepLink: `com.innbucks.customer://purchase?paymentToken=${encodeURIComponent(parsed.authorizationcode)}` }
+        : null,
+    });
+  } catch (e) {
+    console.error('[paynow initiate]', e.message);
+    res.status(502).json({ error: 'Could not reach the payment service right now. Please try again.' });
+  }
+});
+
+// Paynow -> us. Unsigned or wrongly-signed requests are rejected; a good signature only triggers a status
+// check against Paynow itself (recommended by Paynow) before anything is activated.
+app.post('/api/payments/paynow/webhook', express.urlencoded({ extended: false }), async (req, res) => {
+  const pairs = Object.entries(req.body || {}).map(([k, v]) => [k.toLowerCase(), Array.isArray(v) ? String(v[0]) : String(v)]);
+  if (!paynowReady() || !paynowHashValid(pairs)) return res.status(401).send('Invalid hash');
+  const m = Object.fromEntries(pairs);
+  const order = db.prepare('SELECT * FROM paynow_orders WHERE reference=?').get(String(m.reference || ''));
+  if (!order) return res.status(404).send('Order not found');
+  try {
+    const confirmed = await paynowPoll(order.poll_url || m.pollurl);
+    settlePaynowOrder(order.reference, confirmed.status, confirmed.paynowreference, confirmed.amount);
+  } catch (e) {
+    console.error('[paynow webhook]', order.reference, e.message);
+    return res.status(502).send('Retry'); // Paynow resends a failed notification up to 10 times
+  }
+  res.send('OK');
+});
+
+// The app calls this while the customer approves the payment. Paynow is asked at most every ~3.5s per order.
+app.get('/api/payments/paynow/status/:reference', auth, async (req, res) => {
+  const order = db.prepare('SELECT * FROM paynow_orders WHERE reference=? AND user_id=?').get(String(req.params.reference), req.user.id);
+  if (!order) return res.status(404).json({ error: 'Payment order not found.' });
+  if (!order.applied && orderState(order) === 'pending' && order.poll_url && Date.now() - Number(order.last_polled_at || 0) > 3500) {
+    db.prepare('UPDATE paynow_orders SET last_polled_at=? WHERE reference=?').run(Date.now(), order.reference);
+    try {
+      const m = await paynowPoll(order.poll_url);
+      settlePaynowOrder(order.reference, m.status, m.paynowreference, m.amount);
+    } catch (e) { console.error('[paynow poll]', order.reference, e.message); }
+  }
+  const fresh = db.prepare('SELECT * FROM paynow_orders WHERE reference=?').get(order.reference);
+  const freshUser = db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id);
+  const planId = LEGACY_PLAN_IDS[fresh.plan] || fresh.plan;
+  res.json({
+    reference: fresh.reference,
+    status: fresh.applied ? 'paid' : fresh.status, // raw Paynow status (lower-case); 'paid' once the plan is active
+    state: orderState(fresh),                      // paid | pending | failed
+    paid: !!fresh.applied,
+    plan: planId,
+    planLabel: PLAN_LABELS[planId] || planId,
+    amountUsd: fresh.amount_usd,
+    user: safeUser(freshUser),
+    usage: usagePayload(freshUser),
+  });
+});
+
+// Where Paynow sends the customer's browser after card checkout.
+app.get('/api/payments/paynow/return', (req, res) => {
+  const ref = escapeHtml(String(req.query.ref || '').slice(0, 80));
+  res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SixMinds payment</title></head>
+<body style="margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;text-align:center;padding:24px">
+<div><h1 style="font-size:22px;margin:0 0 12px">Thanks - we're confirming your payment</h1>
+<p style="color:#bbb;line-height:1.5;margin:0 0 24px">Go back to the SixMinds app. Your plan switches on as soon as Paynow confirms the payment, usually within a minute.</p>
+<a href="sixminds://paynow-return?ref=${ref}" style="display:inline-block;background:#fff;color:#000;border-radius:999px;padding:14px 26px;font-weight:700;text-decoration:none">Open SixMinds</a></div></body></html>`);
+});
+
+
+// ---------- Synced User Preferences (all Settings rows) ----------
+app.get('/api/preferences', auth, (req, res) => {
+  const row = db.prepare('SELECT * FROM user_preferences WHERE user_id=?').get(req.user.id);
+  if (!row) return res.json({ preferences: null });
+  res.json({
+    preferences: {
+      themePref: row.theme_pref,
+      notificationsEnabled: !!row.notifications_enabled,
+      customPersona: row.custom_persona,
+      avatarColor: row.avatar_color,
+      avatarUri: row.avatar_uri || null,
+      defaultTaskMode: row.default_task_mode,
+      autoSpeakReplies: !!row.auto_speak_replies,
+      speechRate: row.speech_rate,
+      mediaAspect: row.media_aspect,
+    },
+  });
+});
+
+app.put('/api/preferences', auth, (req, res) => {
+  const b = req.body || {};
+  const existing = db.prepare('SELECT * FROM user_preferences WHERE user_id=?').get(req.user.id);
+  const next = {
+    theme_pref: String(b.themePref ?? existing?.theme_pref ?? 'Midnight Blue').slice(0, 40),
+    notifications_enabled: (b.notificationsEnabled ?? (existing ? !!existing.notifications_enabled : true)) ? 1 : 0,
+    custom_persona: String(b.customPersona ?? existing?.custom_persona ?? '').slice(0, 2000),
+    avatar_color: String(b.avatarColor ?? existing?.avatar_color ?? '#1f3b8f').slice(0, 20),
+    avatar_uri: b.avatarUri !== undefined ? (b.avatarUri ? String(b.avatarUri).slice(0, 2800000) : null) : (existing?.avatar_uri || null),
+    default_task_mode: String(b.defaultTaskMode ?? existing?.default_task_mode ?? 'ideas').slice(0, 20),
+    auto_speak_replies: (b.autoSpeakReplies ?? (existing ? !!existing.auto_speak_replies : false)) ? 1 : 0,
+    speech_rate: Math.max(0.5, Math.min(2.0, Number(b.speechRate ?? existing?.speech_rate ?? 1.0))),
+    media_aspect: String(b.mediaAspect ?? existing?.media_aspect ?? 'Square (1:1)').slice(0, 40),
+  };
+  db.prepare(`INSERT INTO user_preferences(user_id,theme_pref,notifications_enabled,custom_persona,avatar_color,avatar_uri,default_task_mode,auto_speak_replies,speech_rate,media_aspect,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+    ON CONFLICT(user_id) DO UPDATE SET
+      theme_pref=excluded.theme_pref,
+      notifications_enabled=excluded.notifications_enabled,
+      custom_persona=excluded.custom_persona,
+      avatar_color=excluded.avatar_color,
+      avatar_uri=excluded.avatar_uri,
+      default_task_mode=excluded.default_task_mode,
+      auto_speak_replies=excluded.auto_speak_replies,
+      speech_rate=excluded.speech_rate,
+      media_aspect=excluded.media_aspect,
+      updated_at=CURRENT_TIMESTAMP`).run(
+    req.user.id, next.theme_pref, next.notifications_enabled, next.custom_persona,
+    next.avatar_color, next.avatar_uri, next.default_task_mode, next.auto_speak_replies,
+    next.speech_rate, next.media_aspect
+  );
+  res.json({ ok: true, preferences: {
+    themePref: next.theme_pref,
+    notificationsEnabled: !!next.notifications_enabled,
+    customPersona: next.custom_persona,
+    avatarColor: next.avatar_color,
+    avatarUri: next.avatar_uri,
+    defaultTaskMode: next.default_task_mode,
+    autoSpeakReplies: !!next.auto_speak_replies,
+    speechRate: next.speech_rate,
+    mediaAspect: next.media_aspect,
+  }});
+});
+
+// Storage limits per plan (bytes): Free Starter = 2 GB, Creator = 20 GB, Studio = 100 GB
+const STORAGE_LIMITS_BYTES = {
+  free: 2 * 1024 * 1024 * 1024,
+  starter: 2 * 1024 * 1024 * 1024,
+  pro: 20 * 1024 * 1024 * 1024,
+  creator: 20 * 1024 * 1024 * 1024,
+  premium: 100 * 1024 * 1024 * 1024,
+  studio: 100 * 1024 * 1024 * 1024,
+};
+
+function getStorageLimitBytes(plan) {
+  return STORAGE_LIMITS_BYTES[String(plan || 'free').toLowerCase()] || STORAGE_LIMITS_BYTES.free;
+}
+
+function getUserStorageStats(userId, plan) {
+  const convRow = db.prepare('SELECT COALESCE(SUM(LENGTH(CAST(messages_json AS BLOB)) + LENGTH(CAST(title AS BLOB))), 0) AS bytes, COUNT(*) AS cnt FROM conversations WHERE user_id=?').get(userId);
+  const nbRow = db.prepare('SELECT COALESCE(SUM(LENGTH(CAST(sources_json AS BLOB)) + LENGTH(CAST(instructions AS BLOB)) + LENGTH(CAST(title AS BLOB))), 0) AS bytes, COUNT(*) AS cnt FROM notebooks WHERE user_id=?').get(userId);
+  const libRow = db.prepare('SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB)) + LENGTH(CAST(title AS BLOB))), 0) AS bytes, COUNT(*) AS cnt FROM library_items WHERE user_id=?').get(userId);
+  const prefRow = db.prepare('SELECT COALESCE(LENGTH(CAST(avatar_uri AS BLOB)), 0) AS bytes FROM user_preferences WHERE user_id=?').get(userId);
+  const convBytes = Number(convRow?.bytes || 0);
+  const nbBytes = Number(nbRow?.bytes || 0);
+  const libBytes = Number(libRow?.bytes || 0) + Number(prefRow?.bytes || 0);
+  const usedBytes = convBytes + nbBytes + libBytes;
+  const limitBytes = getStorageLimitBytes(plan);
+  return {
+    usedBytes,
+    limitBytes,
+    limitGb: Math.round(limitBytes / (1024 * 1024 * 1024)),
+    pct: Math.min(100, Math.round((usedBytes / limitBytes) * 1000) / 10),
+    breakdown: {
+      conversations: { bytes: convBytes, count: Number(convRow?.cnt || 0) },
+      notebooks: { bytes: nbBytes, count: Number(nbRow?.cnt || 0) },
+      media: { bytes: libBytes, count: Number(libRow?.cnt || 0) },
+    },
+  };
+}
+
+// Safe non-destructive schema upgrades for notebooks & conversations
+["template TEXT NOT NULL DEFAULT 'organise'", "instructions TEXT NOT NULL DEFAULT ''", "sources_json TEXT NOT NULL DEFAULT '[]'", "pinned INTEGER NOT NULL DEFAULT 0"].forEach((colDef) => {
+  try { db.exec(`ALTER TABLE notebooks ADD COLUMN ${colDef}`); } catch (_) {}
+});
+try { db.exec('ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0'); } catch (_) {}
+
+// Storage endpoint (strictly scoped to authenticated user)
+app.get('/api/storage', auth, (req, res) => {
+  const stats = getUserStorageStats(req.user.id, effectivePlan(req.user));
+  res.json({ storage: stats, plan: effectivePlan(req.user) });
+});
+
+// ---------- Conversations (strictly isolated per user_id) ----------
+app.get('/api/conversations', auth, (req, res) => {
+  const rows = db.prepare('SELECT id, title, messages_json, pinned, created_at, updated_at FROM conversations WHERE user_id=? ORDER BY pinned DESC, updated_at DESC').all(req.user.id);
+  const conversations = rows.map((r) => {
+    let messages = [];
+    try { const parsed = JSON.parse(r.messages_json || '[]'); if (Array.isArray(parsed)) messages = parsed; } catch (_) {}
+    return { id: r.id, title: r.title, messages, pinned: !!r.pinned, createdAt: r.created_at, updatedAt: r.updated_at };
+  });
+  res.json({ conversations });
+});
+
+app.put('/api/conversations/:id', auth, (req, res) => {
+  const id = String(req.params.id || '').trim().slice(0, 120);
+  if (!id) return res.status(400).json({ error: 'Conversation id is required.' });
+  const existing = db.prepare('SELECT user_id FROM conversations WHERE id=?').get(id);
+  if (existing && existing.user_id !== req.user.id) {
+    return res.status(403).json({ error: 'Forbidden.' });
+  }
+  const title = String(req.body?.title || 'New session').trim().slice(0, 140) || 'New session';
+  const rawMsgs = Array.isArray(req.body?.messages) ? req.body.messages.slice(-200) : [];
+  const messagesJson = JSON.stringify(rawMsgs);
+  const storage = getUserStorageStats(req.user.id, effectivePlan(req.user));
+  const incomingBytes = Buffer.byteLength(messagesJson, 'utf8') + Buffer.byteLength(title, 'utf8');
+  if (!existing && storage.usedBytes + incomingBytes > storage.limitBytes) {
+    return res.status(413).json({
+      error: `Storage limit reached (${storage.limitGb} GB). Upgrade for more storage.`,
+      storageLimit: true,
+      storage,
+    });
+  }
+  const pinned = req.body?.pinned ? 1 : 0;
+  const now = Date.now();
+  const createdAt = Number(req.body?.createdAt) || now;
+  const updatedAt = Number(req.body?.updatedAt) || now;
+  db.prepare(`
+    INSERT INTO conversations(id, user_id, title, messages_json, pinned, created_at, updated_at)
+    VALUES(?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      title=excluded.title,
+      messages_json=excluded.messages_json,
+      pinned=excluded.pinned,
+      updated_at=excluded.updated_at
+    WHERE conversations.user_id=excluded.user_id
+  `).run(id, req.user.id, title, messagesJson, pinned, createdAt, updatedAt);
+  res.json({ ok: true, id, pinned: !!pinned, updatedAt });
+});
+
+app.delete('/api/conversations/:id', auth, (req, res) => {
+  db.prepare('DELETE FROM conversations WHERE id=? AND user_id=?').run(String(req.params.id), req.user.id);
+  res.json({ ok: true });
+});
+
+app.delete('/api/conversations', auth, (req, res) => {
+  db.prepare('DELETE FROM conversations WHERE user_id=?').run(req.user.id);
+  res.json({ ok: true });
+});
+
+// ---------- Notebooks ----------
+app.get('/api/notebooks', auth, (req, res) => {
+  const rows = db.prepare('SELECT id, title, template, instructions, sources_json, pinned, created_at FROM notebooks WHERE user_id=? ORDER BY pinned DESC, created_at DESC').all(req.user.id);
+  const notebooks = rows.map((r) => {
+    let sources = [];
+    try { const parsed = JSON.parse(r.sources_json || '[]'); if (Array.isArray(parsed)) sources = parsed; } catch (_) {}
+    return { id: r.id, title: r.title, template: r.template || 'organise', instructions: r.instructions || '', sources, pinned: !!r.pinned, createdAt: r.created_at };
+  });
+  res.json({ notebooks });
+});
+
+app.post('/api/notebooks', auth, (req, res) => {
+  const title = String(req.body?.title || '').trim().slice(0, 80);
+  if (!title) return res.status(400).json({ error: 'Notebook title is required.' });
+  const id = String(req.body?.id || `nb_${randomBytes(6).toString('hex')}`).slice(0, 80);
+  const template = String(req.body?.template || 'organise').slice(0, 40);
+  const instructions = String(req.body?.instructions || '').slice(0, 2000);
+  const sources = Array.isArray(req.body?.sources) ? req.body.sources.slice(0, 50) : [];
+  db.prepare('INSERT OR REPLACE INTO notebooks(id,user_id,title,template,instructions,sources_json) VALUES(?,?,?,?,?,?)')
+    .run(id, req.user.id, title, template, instructions, JSON.stringify(sources));
+  res.status(201).json({ notebook: { id, title, template, instructions, sources } });
+});
+
+app.put('/api/notebooks/:id', auth, (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const row = db.prepare('SELECT id, user_id, title, template, instructions, sources_json, pinned FROM notebooks WHERE id=? AND user_id=?').get(id, req.user.id);
+  if (!row) return res.status(404).json({ error: 'Notebook not found.' });
+  const title = req.body?.title !== undefined ? String(req.body.title).trim().slice(0, 80) : row.title;
+  const template = req.body?.template !== undefined ? String(req.body.template).slice(0, 40) : (row.template || 'organise');
+  const instructions = req.body?.instructions !== undefined ? String(req.body.instructions).slice(0, 2000) : (row.instructions || '');
+  const sources = Array.isArray(req.body?.sources) ? req.body.sources.slice(0, 50) : (() => { try { return JSON.parse(row.sources_json || '[]'); } catch { return []; } })();
+  const pinned = req.body?.pinned !== undefined ? (req.body.pinned ? 1 : 0) : (row.pinned ? 1 : 0);
+  db.prepare('UPDATE notebooks SET title=?, template=?, instructions=?, sources_json=?, pinned=? WHERE id=? AND user_id=?')
+    .run(title, template, instructions, JSON.stringify(sources), pinned, id, req.user.id);
+  res.json({ ok: true, notebook: { id, title, template, instructions, sources, pinned: !!pinned } });
+});
+
+app.delete('/api/notebooks/:id', auth, (req, res) => {
+  db.prepare('DELETE FROM notebooks WHERE id=? AND user_id=?').run(String(req.params.id), req.user.id);
+  res.json({ ok: true });
+});
+
+// ---------- Scheduled Tasks ----------
+app.get('/api/scheduled', auth, (req, res) => {
+  const rows = db.prepare('SELECT id, title, prompt, schedule_label, created_at FROM scheduled_tasks WHERE user_id=? ORDER BY created_at DESC').all(req.user.id);
+  res.json({ tasks: rows });
+});
+
+app.post('/api/scheduled', auth, (req, res) => {
+  const title = String(req.body?.title || '').trim().slice(0, 100);
+  const prompt = String(req.body?.prompt || title).trim().slice(0, 1000);
+  const scheduleLabel = String(req.body?.scheduleLabel || 'Daily · 09:00').trim().slice(0, 60);
+  if (!title) return res.status(400).json({ error: 'Task title is required.' });
+  const id = `sch_${randomBytes(6).toString('hex')}`;
+  db.prepare('INSERT INTO scheduled_tasks(id,user_id,title,prompt,schedule_label) VALUES(?,?,?,?,?)').run(id, req.user.id, title, prompt, scheduleLabel);
+  res.status(201).json({ task: { id, title, prompt, schedule_label: scheduleLabel } });
+});
+
+app.delete('/api/scheduled/:id', auth, (req, res) => {
+  db.prepare('DELETE FROM scheduled_tasks WHERE id=? AND user_id=?').run(String(req.params.id), req.user.id);
+  res.json({ ok: true });
+});
+
+// ---------- Library (Documents, Styles, Media) ----------
+app.get('/api/library', auth, (req, res) => {
+  const rows = db.prepare('SELECT id, kind, title, content, created_at FROM library_items WHERE user_id=? ORDER BY created_at DESC LIMIT 200').all(req.user.id);
+  res.json({ items: rows });
+});
+
+app.post('/api/library', auth, (req, res) => {
+  const kind = String(req.body?.kind || 'doc');
+  if (!['doc', 'style', 'media'].includes(kind)) return res.status(400).json({ error: 'Invalid library item kind.' });
+  const title = String(req.body?.title || 'Untitled').trim().slice(0, 120);
+  const content = String(req.body?.content || '').slice(0, 20000);
+  const id = `lib_${randomBytes(6).toString('hex')}`;
+  db.prepare('INSERT INTO library_items(id,user_id,kind,title,content) VALUES(?,?,?,?,?)').run(id, req.user.id, kind, title, content);
+  res.status(201).json({ item: { id, kind, title, content } });
+});
+
+app.delete('/api/library/:id', auth, (req, res) => {
+  db.prepare('DELETE FROM library_items WHERE id=? AND user_id=?').run(String(req.params.id), req.user.id);
+  res.json({ ok: true });
+});
+
+
+// ---------- Avatar Image Upload (persisted in SQLite database) ----------
+app.put('/api/user/avatar', auth, (req, res) => {
+  const raw = String(req.body?.imageData || req.body?.avatarData || '').trim();
+  if (!raw) return res.status(400).json({ error: 'Provide an image as a base64 data URI.' });
+  const match = raw.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match) return res.status(400).json({ error: 'Unsupported image format. Use JPEG, PNG, or WebP.' });
+  if (raw.length > 2_800_000) return res.status(413).json({ error: 'Avatar image is too large (max ~2 MB).' });
+  db.prepare('UPDATE users SET avatar_data=? WHERE id=?').run(raw, req.user.id);
+  db.prepare(`INSERT INTO user_preferences(user_id,avatar_uri,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)
+    ON CONFLICT(user_id) DO UPDATE SET avatar_uri=excluded.avatar_uri, updated_at=CURRENT_TIMESTAMP`).run(req.user.id, raw);
+  const freshUser = db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id);
+  res.json({ ok: true, avatarData: raw, user: safeUser(freshUser) });
+});
+
+app.delete('/api/user/avatar', auth, (req, res) => {
+  db.prepare('UPDATE users SET avatar_data=NULL WHERE id=?').run(req.user.id);
+  db.prepare('UPDATE user_preferences SET avatar_uri=NULL, updated_at=CURRENT_TIMESTAMP WHERE user_id=?').run(req.user.id);
+  const freshUser = db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id);
+  res.json({ ok: true, avatarData: null, user: safeUser(freshUser) });
+});
+
+// ---------- Protected Admin Dashboard & Spending Controls ----------
+app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+  const monthKey = currentMonthKey();
+  const dayKey = today();
+  const totalUsers = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
+  const monthTokens = db.prepare(`
+    SELECT
+      COALESCE(SUM(input_tokens), 0) AS inputTokens,
+      COALESCE(SUM(cached_input_tokens), 0) AS cachedInputTokens,
+      COALESCE(SUM(output_tokens), 0) AS outputTokens,
+      COALESCE(SUM(cost_usd), 0) AS costUsd,
+      COUNT(*) AS requests
+    FROM token_ledger WHERE substr(created_at, 1, 7) = ?
+  `).get(monthKey);
+  const todayTokens = db.prepare(`
+    SELECT COALESCE(SUM(cost_usd), 0) AS costUsd, COUNT(*) AS requests
+    FROM token_ledger WHERE substr(created_at, 1, 10) = ?
+  `).get(dayKey);
+  const planRows = db.prepare('SELECT plan, COUNT(*) AS count FROM users GROUP BY plan').all();
+  const alerts = db.prepare('SELECT threshold_pct, spent_usd, budget_usd, month_key, created_at FROM budget_alerts WHERE month_key=? ORDER BY threshold_pct ASC').all(monthKey);
+  const budgetPct = GLOBAL_BUDGET_USD > 0 ? Number(((Number(monthTokens.costUsd || 0) / GLOBAL_BUDGET_USD) * 100).toFixed(2)) : 0;
+  res.json({
+    monthKey,
+    totalUsers,
+    usersByPlan: planRows,
+    budget: {
+      globalBudgetUsd: GLOBAL_BUDGET_USD,
+      spentMonthUsd: Number((monthTokens.costUsd || 0).toFixed(6)),
+      spentTodayUsd: Number((todayTokens.costUsd || 0).toFixed(6)),
+      budgetUsedPercent: budgetPct,
+      killSwitchActive: runtimeKillSwitch,
+    },
+    tokensMonth: {
+      inputTokens: Number(monthTokens.inputTokens || 0),
+      cachedInputTokens: Number(monthTokens.cachedInputTokens || 0),
+      outputTokens: Number(monthTokens.outputTokens || 0),
+      requests: Number(monthTokens.requests || 0),
+    },
+    requestsToday: Number(todayTokens.requests || 0),
+    alerts,
+  });
+});
+
+app.get('/api/admin/alerts', requireAdmin, (_req, res) => {
+  const rows = db.prepare('SELECT id, threshold_pct, spent_usd, budget_usd, month_key, created_at FROM budget_alerts ORDER BY id DESC LIMIT 100').all();
+  res.json({ alerts: rows });
+});
+
+app.post('/api/admin/kill-switch', requireAdmin, (req, res) => {
+  runtimeKillSwitch = Boolean(req.body?.active);
+  console.warn(`[SixMinds Admin] AI kill switch set to: ${runtimeKillSwitch}`);
+  res.json({ ok: true, killSwitchActive: runtimeKillSwitch });
+});
+
+app.all('/api/ai', auth, async (req,res) => {
+  if (!['GET','POST'].includes(req.method)) return res.status(405).json({ error: 'Method not allowed.' });
+  await proxyAI(req,res,{ target: req.query.target, path: req.query.path });
+});
+app.use((err, _req, res, _next) => { console.error('[SixMinds API]', err.message); res.status(500).json({ error: 'Unexpected server error.' }); });
+
+app.listen(PORT, HOST, () => console.log(`[SixMinds] API listening on http://${HOST}:${PORT}`));

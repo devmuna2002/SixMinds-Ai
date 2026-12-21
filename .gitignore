@@ -1,0 +1,11 @@
+node_modules/
+.expo/
+.env
+dist/
+dist-*/
+*.log
+backend/*.db
+backend/*.db-journal
+backend/*.sqlite
+backend/*.sqlite3
+backend/data/

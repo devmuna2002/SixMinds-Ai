@@ -1,0 +1,94 @@
+# LIX / 6Minds Upgrade Plan (from LIX AI — NEXT-GENERATION specification)
+
+Status tracked against the master spec. Implemented incrementally on the
+existing architecture — no rebuild, auth/API/models/DB/history preserved.
+
+## Existing architecture (inspected)
+- **Frontend:** Expo/React Native single-shell app (`App.js` ~6.9k lines,
+  `src/components.js`, `src/ai.js`). Screens: home, chat, voice, auth,
+  settings, library, notebooks, customize, scheduled, business, plans.
+- **Backend:** `backend/server.js` (Node/Express) — auth, usage limits,
+  plans, AI proxy (`/api/ai?target=gen`), site-info fetch. Secrets server-side.
+- **Intent/routing:** `autoConfigureRequest` in `src/ai.js` (image edit,
+  image mode, follow-up tweaks, explicit image requests, picture-form
+  auto-switch, detail-reply, confirmation, ambiguous-visual ask-first).
+- **Context:** last 16 turns verbatim + older turns compressed to a
+  transcript system message (`runGeneration` in `App.js`).
+- **Images:** model router (`pickImageModel`) + 90–120s deadlines, PNG/JPG.
+
+## Phase status
+- **Phase 1 — Intelligence foundation ✅ DONE**
+  - Intent engine exists and was strengthened: referential requests
+    ("make the flier", "yes", "do it") now rebuild the brief from history
+    (`designContextFromHistory`), so business topics survive follow-ups.
+  - System instructions upgraded: intent-over-keywords, essential-vs-optional
+    clarification (ask once, only for essential info; date/venue/contact are
+    optional and NEVER block generation), execute-don't-describe, silent
+    self-verification before delivery, live-information honesty rules
+    (no fabricated rankings; official chart links for the user's country).
+  - Flier detail-nagging removed entirely (`flyerDetailsToAsk` → `[]`,
+    blocking prompt deleted from `App.js`).
+  - Formal `classifyIntent()` now tags every request with
+    intent/subtype/decision (ANSWER/ASK/EXECUTE/RESEARCH) + missing-optional
+    list; RESEARCH routes to a live-honesty hint. Adaptive reasoning tiers
+    (fast/standard/deep output budgets; Think = deep) wired into `chat()`.
+    Self-evaluation guard (`evaluateReply`) wired into the chat flow.
+    Also fixed latent bug: `getChatModel()` was called but never defined
+    (streaming silently fell back to the JSON path).
+- **Phase 2 — Memory 🟡 PARTIAL**
+  - Short-term: conversation history + older-transcript compression ✅
+  - Notebooks act as project memory (instructions + sources) ✅
+  - Long-term client memory ✅: durable facts (projects, business,
+    preferences, explicit "remember…") extracted from user messages,
+    persisted on-device (`lix_memory_v1`), injected each turn so
+    references like "its dashboard" resolve across sessions.
+    Corrections replace outdated business/name facts (`mergeMemories`);
+    relevance selection prioritises project memories for referential
+    follow-ups (`selectRelevantMemories`). User controls: Settings →
+    General → Memory lists saved facts with per-item delete + clear all.
+  - Server-side vector memory / RAG: not yet (needs backend DB + embeddings)
+- **Phase 3 — Reasoning ✅ DONE (prompt-level)**
+  - **LIX Think mode** added (mode menu): plan → subtasks → verify → deliver,
+    no hidden chain-of-thought exposed.
+- **Phase 4 — Execution 🟡 PARTIAL**
+  - Image generation, web fetch (`fetchSiteInfo` for referenced URLs),
+    attachments, voice ✅. PDF/spreadsheet/code execution: not yet
+    (needs sandboxed backend runners — must not be faked).
+- **Phase 5 — Specialist agents 🟡 PARTIAL**
+  - Encoded as system-prompt specialisms (researcher/developer/designer/
+    analyst/writer/tutor/planner rules in `BASE_SYSTEM`) + image model
+    routing. Separate agent processes not yet built.
+  - `classifyIntent` now returns a `specialist` per request (all 16 spec
+    categories) and App passes a specialist-focus hint into chat.
+- **Phase 6 — Advanced capabilities 🟡 PARTIAL**
+  - Voice input/output, image understanding via attachments ✅.
+  - Developer workspace / autonomous workflows: future phases.
+- **Phase 7 — Evaluation 🟡 PARTIAL**
+  - Regression suites for router + flier style guide (27 assertions,
+    run per-change). 100–300-case eval set + admin dashboard: future.
+  - Repo evaluation suite `tests/intelligence.test.mjs` (170 assertions,
+    per-category scoring): intent 45 cases incl. the behaviour-guide
+    examples, specialists, routing, memory extract/merge/select, tiers,
+    eval guard, design dims/style, guide context extraction, verified
+    math, destructive-action safety, brand-memory reuse.
+    Run: `node tests/intelligence.test.mjs`. Model-quality scoring
+    (live API) and admin dashboard remain future work.
+
+## Design-intelligence additions (this round)
+- Topic fidelity: zero religious elements unless explicitly faith/church;
+  business palette priority over worship defaults.
+- Soft thin strokes only — no heavy outlines.
+- Density cap: max 4 information elements, one alignment axis, generous
+  whitespace (headline 60% / subject 25% / info 15%).
+- **BlueBrands brand intelligence:** whenever Bluebrands is the subject,
+  sky-blue identity (vivid sky accent over deep navy + white, Bluebrands
+  wordmark) is applied automatically — never a reinvented palette.
+- Subtype sizes: business card landscape preset (1050×600) alongside
+  square social (1080×1080) and A6 print.
+
+## UI additions (this round)
+- Chat top bar: transparent with dark→transparent fade gradient; capsule
+  transparent. Text input pill fully transparent.
+- Generation skeleton sized to the actual flier aspect (square/A6) with a
+  live percentage + stage label underneath.
+- Edge-swipe (left 24px strip) opens the side-panel drawer on chat/home.
