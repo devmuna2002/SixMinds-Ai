@@ -882,6 +882,7 @@ function AppShell() {
     const userMsg = o.userMsg || {
       id: uid(), role: 'user', text, mode: effMode, ts: Date.now(),
       attachmentUri: att ? att.uri : null,
+      attachmentUris: att ? (att.uris && att.uris.length ? att.uris : [att.uri]) : null,
       imagePrompt: effMode === 'image' ? text : null,
     };
     if (!o.skipUserBubble) pushMessages(convId, [userMsg]);
@@ -971,19 +972,55 @@ function AppShell() {
       // Keep a useful memory of the full active conversation. Older messages are
       // carried as a compact transcript, while the newest messages remain in
       // their original user/assistant roles for accurate turn-by-turn context.
-      const allChatMessages = (o.baseMessages || conv.messages || [])
-        .concat(o.skipUserBubble ? [] : [userMsg])
-        .map((m) => {
-          if (m.role === 'user') return { role: 'user', content: String(m.text || '[shared a photo]') };
-          if (m.kind === 'image') return { role: 'assistant', content: `[I created an image: ${m.prompt || 'artwork'}]` };
-          if (m.kind === 'error' || m.kind === 'note') return null;
-          return { role: 'assistant', content: String(m.text || '') };
-        })
-        .filter((m) => m && m.content.trim());
+      const chatSource = (o.baseMessages || conv.messages || []).concat(o.skipUserBubble ? [] : [userMsg]);
+      // Active image context: the current message's images, otherwise the
+      // most recent earlier image in this conversation — so the model
+      // actually RECEIVES the pixels as multimodal content parts instead
+      // of the old text-only flattening that dropped every attachment.
+      const latestImg = Ai.latestImageMessage(chatSource);
+      const activeUris = att && att.uri ? (att.uris && att.uris.length ? att.uris : [att.uri]) : (latestImg ? latestImg.uris : []);
+      const activeDataByUri = {};
+      if (activeUris.length) {
+        await Promise.all(activeUris.map(async (u) => {
+          try { activeDataByUri[u] = await Ai.fileToDataUri(u); } catch (e) { activeDataByUri[u] = null; }
+        }));
+        const anyOk = activeUris.some((u) => activeDataByUri[u]);
+        if (att && att.uri && !anyOk) {
+          throw new Error('I could not read the attached image on this device (the file may have been cleared). Please attach it again and send your message.');
+        }
+        if (att && att.uri && Object.values(activeDataByUri).some((d) => d && d.length > Ai.MAX_IMAGE_DATA_CHARS)) {
+          throw new Error('The attached image is too large to send for analysis. Please choose a smaller or compressed image.');
+        }
+      }
+      let activeEntry = null;
+      const allChatMessages = [];
+      for (const m of chatSource) {
+        if (!m) continue;
+        if (m.role === 'user') {
+          const uris = Ai.messageImageUris(m);
+          const imgs = uris.filter((u) => activeUris.includes(u)).map((u) => activeDataByUri[u]).filter(Boolean);
+          const content = imgs.length
+            ? Ai.userContentWithImages(String(m.text || '[shared a photo]'), imgs)
+            : String(m.text || (uris.length ? '[image attached earlier in this conversation]' : ''));
+          if (content) {
+            const entry = { role: 'user', content, _src: m };
+            allChatMessages.push(entry);
+            if (imgs.length) activeEntry = entry;
+          }
+        } else if (m.kind === 'image') {
+          allChatMessages.push({ role: 'assistant', content: `[I created an image: ${m.prompt || 'artwork'}]`, _src: m });
+        } else if (m.kind === 'error' || m.kind === 'note') {
+          continue;
+        } else if (String(m.text || '').trim()) {
+          allChatMessages.push({ role: 'assistant', content: String(m.text || ''), _src: m });
+        }
+      }
       const recentHistory = allChatMessages.slice(-16);
+      if (activeEntry && !recentHistory.includes(activeEntry)) recentHistory.unshift(activeEntry);
       const olderHistory = allChatMessages.slice(0, -16);
+      const textOfContent = (c) => (Array.isArray(c) ? c.filter((p) => p && p.type === 'text').map((p) => p.text).join(' ') : String(c || ''));
       const olderTranscript = olderHistory
-        .map((m) => `${m.role === 'user' ? 'User' : 'LIX'}: ${m.content}`)
+        .map((m) => `${m.role === 'user' ? 'User' : 'LIX'}: ${textOfContent(m.content)}`)
         .join('\n\n')
         .slice(-8000);
       const history = [];
@@ -996,7 +1033,7 @@ function AppShell() {
         });
       }
       // Preserve the chronological sequence; do not discard consecutive turns.
-      history.push(...recentHistory);
+      history.push(...recentHistory.map((e) => ({ role: e.role, content: e.content })));
       // If the message references a website, fetch it live and ground the
       // answer in its real content instead of guessing.
       // Long-term memory: store durable facts from this message (projects,
@@ -1101,7 +1138,7 @@ function AppShell() {
     if (!requireAuth()) return;
     runGeneration(userMsg.text || '', {
       modeOverride: userMsg.mode || 'chat',
-      attachmentOverride: userMsg.attachmentUri ? { uri: userMsg.attachmentUri } : null,
+      attachmentOverride: userMsg.attachmentUri ? { uri: userMsg.attachmentUri, uris: userMsg.attachmentUris && userMsg.attachmentUris.length ? userMsg.attachmentUris : [userMsg.attachmentUri] } : null,
       skipUserBubble: true,
       userMsg,
       convIdOverride: activeConv.id,
@@ -1130,13 +1167,48 @@ function AppShell() {
     }
   };
 
+  // Adopt picked/camera assets: validate type/size, compress at pick time
+  // (quality/maxWidth options), copy into persistent storage so the URI
+  // survives restarts, and merge into the attachment (max 3 images).
+  const adoptPickedAssets = async (assets) => {
+    const picked = [];
+    for (const a of assets || []) {
+      const uri = a.uri;
+      const mime = a.mimeType || '';
+      const supported = Ai.isSupportedImageUri(uri) || /^image\//i.test(mime);
+      if (!supported) {
+        Alert.alert('Unsupported file', 'That file type is not supported. Please attach a JPG, PNG, WEBP or HEIC image.');
+        continue;
+      }
+      try {
+        const info = await FileSystem.getInfoAsync(uri);
+        if (info && !info.isDirectory && info.size > 10 * 1024 * 1024) {
+          Alert.alert('Image too large', 'That image is larger than 10 MB. Please choose a smaller or compressed image.');
+          continue;
+        }
+      } catch (e) {}
+      picked.push({ uri, name: a.fileName || 'photo' });
+    }
+    if (!picked.length) return;
+    const persisted = [];
+    for (const p of picked) persisted.push(await Ai.persistImageUri(p.uri));
+    setAttachment((prev) => {
+      const existing = prev && prev.uris && prev.uris.length ? prev.uris : (prev && prev.uri ? [prev.uri] : []);
+      const merged = [...existing];
+      for (const u of persisted) {
+        if (!merged.includes(u) && merged.length < 3) merged.push(u);
+      }
+      return { uri: merged[0], name: picked[picked.length - 1].name, uris: merged };
+    });
+  };
+
   const pickAttachment = async () => {
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (perm && perm.status !== 'granted') { Alert.alert('Photos', 'Allow photo access so LIX can use your picture.'); return; }
-      const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.85 });
-      if (!res.canceled && res.assets && res.assets[0]) {
-        setAttachment({ uri: res.assets[0].uri, name: res.assets[0].fileName || 'photo' });
+      const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.75, maxWidth: 1600, allowsMultipleSelection: true });
+      if (!res.canceled && res.assets && res.assets.length) {
+        await adoptPickedAssets(res.assets);
       }
     } catch (e) {
       Alert.alert('Photos', 'Could not open your photo library on this device.');
@@ -1147,9 +1219,9 @@ function AppShell() {
     try {
       const perm = await ImagePicker.requestCameraPermissionsAsync();
       if (perm && perm.status !== 'granted') { Alert.alert('Camera', 'Allow camera access so SixMinds can take a photo.'); return; }
-      const res = await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], quality: 0.85 });
+      const res = await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], quality: 0.75, maxWidth: 1600 });
       if (!res.canceled && res.assets && res.assets[0]) {
-        setAttachment({ uri: res.assets[0].uri, name: res.assets[0].fileName || 'camera-photo' });
+        await adoptPickedAssets(res.assets);
       }
     } catch (e) {
       Alert.alert('Camera', 'Camera is not available on this device.');
@@ -1642,6 +1714,13 @@ function AppShell() {
           <Ionicons name="close-circle" size={22} color="#ffffff" />
         </Pressable>
       </View>
+      {attachment.uris && attachment.uris.length > 1 ? (
+        <View style={{ flexDirection: 'row', gap: 6, paddingHorizontal: 2 }}>
+          {attachment.uris.map((u, ui) => (
+            <RNImage key={`${u}-${ui}`} source={{ uri: u }} style={{ width: 44, height: 44, borderRadius: 10 }} />
+          ))}
+        </View>
+      ) : null}
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingHorizontal: 2 }}>
         {[
           { label: 'Describe it', prompt: 'Describe this image in detail.' },

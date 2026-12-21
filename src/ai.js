@@ -576,7 +576,7 @@ const MODE_SYSTEMS = {
 const EXPLICIT_IMAGE_GEN_RE = /\b(generate|create|make|draw|render|design|paint|sketch|produce|illustrate)\b.{0,28}\b(image|picture|photo|photograph|poster|flyer|flier|brochure|logo|banner|icon|thumbnail|artwork|illustration|portrait|wallpaper|graphic|card|cover|mockup|png|jpg|jpeg)\b/i;
 const SHORT_IMAGE_NOUN_RE = /^(a |an )?(logo|poster|flyer|flier|brochure|banner|wallpaper|portrait|illustration|thumbnail|icon|artwork|photo|picture) (of|for) /i;
 const AMBIGUOUS_VISUAL_RE = /\b(visualize|visualise|imagine|show me what|what would .+ look like|how would .+ look|picture what)\b/i;
-const IMAGE_EDIT_VERB_RE = /\b(edit|change|replace|remove|retouch|modify|update|swap|erase|fix|enhance|restyle|recolor|recolour|adjust|transform|make it|add|darker|brighter|warmer|cooler|bigger|smaller|cleaner|sharper|different color|different colour|another version|variation|regenerate|redo|try again)\b/i;
+const IMAGE_EDIT_VERB_RE = /\b(edit|change|replace|remove|retouch|modify|update|swap|erase|fix|enhance|restyle|recolor|recolour|adjust|transform|make it|add|darker|brighter|warmer|cooler|bigger|smaller|cleaner|sharper|different color|different colour|another version|variation|regenerate|redo|try again|imitate|recreate)\b/i;
 const PICTURE_FORM_RE = /\b(in|as|into|want|need|give me|send|show|make|turn|convert|put)\b.{0,22}\b(picture|image|photo|photograph|visual|graphic|png|jpg|jpeg|pic)\b(\s*(form|format|version|please|pls|instead|now))?|\b(picture|image|photo|png|jpg)\s+(form|format|version|please|pls)\b/i;
 const PNG_HINT_RE = /\b(png|transparent|cutout|logo|icon|badge|sticker|emblem|minimal flat)\b/i;
 
@@ -674,6 +674,9 @@ export function classifyIntent(text, history, attachment, currentMode) {
   if (/\b(delete|drop|destroy|wipe|purge)\b[^.\n]{0,50}\b(all|everything|records?|data|customers?|files?|database)\b/i.test(t) || /\b(drop\s+table|delete\s+from)\b/i.test(t)) {
     return { intent: 'safety', subtype: 'destructive_operation', decision: 'ASK', specialist: null, subject: t, missingEssential: ['confirmation'], missingOptional };
   }
+  if (attachment && attachment.uri && /\b(analyse|analyze|extract|identify|compare|describe|summarise|summarize|read|explain|look at|what is in)\b/i.test(t)) {
+    return { intent: 'file_analysis', subtype: 'multimodal', decision: 'EXECUTE', specialist: 'analyst', subject: t, missingOptional };
+  }
   const wantsDesign = currentMode === 'image'
     || EXPLICIT_IMAGE_GEN_RE.test(t) || SHORT_IMAGE_NOUN_RE.test(t)
     || PICTURE_FORM_RE.test(t) || isReferentialImageRequest(t) || isDanglingImageRequest(t)
@@ -699,9 +702,6 @@ export function classifyIntent(text, history, attachment, currentMode) {
       missingEssential: dangling && !ctx ? ['subject'] : [],
       missingOptional,
     };
-  }
-  if (attachment && attachment.uri && /\b(analyse|analyze|summarise|summarize|read|explain|look at|what is in|describe)\b/i.test(t)) {
-    return { intent: 'file_analysis', subtype: 'multimodal', decision: 'EXECUTE', specialist: 'analyst', subject: t, missingOptional };
   }
   if (/\b(trending|latest|current(ly)?|today|tonight|this week|news|weather|rankings?|charts?|top\s+songs?|prices?\s+(?:now|today)|deep[- ]search|search|research|look\s?up|find information|information about|all about|everything about)\b/i.test(t)) {
     return { intent: 'research', subtype: 'live_information', decision: 'RESEARCH', specialist: 'researcher', subject: t, missingOptional };
@@ -999,6 +999,76 @@ export async function deepSearch(text, signal) {
   const combined = `WEB SEARCH RESULTS for "${query}" (trusted sources ranked first):\n${lines.join('\n')}`
     + (site.text ? `\n\nDEEP FETCH — full text from the top sources:\n${site.text}` : '');
   return { query, urls, results, text: combined.slice(0, 18000) };
+}
+
+// ===================== VISION / IMAGE CONTENT HELPERS =====================
+export const MAX_IMAGE_DATA_CHARS = 12000000; // ~9MB binary as base64 data URI
+
+export function imageMimeForUri(uri) {
+  const ext = String(uri || '').split('?')[0].match(/\.([a-z0-9]+)$/i);
+  const e = ext ? ext[1].toLowerCase() : '';
+  if (e === 'png') return 'image/png';
+  if (e === 'webp') return 'image/webp';
+  if (e === 'heic') return 'image/heic';
+  if (e === 'heif') return 'image/heif';
+  if (e === 'gif') return 'image/gif';
+  return 'image/jpeg';
+}
+
+export function isSupportedImageUri(uri) {
+  const ext = String(uri || '').split('?')[0].match(/\.([a-z0-9]+)$/i);
+  if (!ext) return false;
+  return ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif', 'gif'].includes(ext[1].toLowerCase());
+}
+
+// All image URIs carried by a stored user message (multi-attach aware).
+export function messageImageUris(m) {
+  if (!m) return [];
+  if (Array.isArray(m.attachmentUris) && m.attachmentUris.length) return m.attachmentUris.filter(Boolean);
+  return m.attachmentUri ? [m.attachmentUri] : [];
+}
+
+// The most recent user message that carried images = the active image context.
+export function latestImageMessage(messages) {
+  if (!Array.isArray(messages)) return null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m && m.role === 'user') {
+      const uris = messageImageUris(m);
+      if (uris.length) return { message: m, uris };
+    }
+  }
+  return null;
+}
+
+// OpenAI-compatible multimodal content: plain string when there are no
+// images, otherwise [{text},{image_url:{url:dataUri}}, ...] parts.
+export function userContentWithImages(text, dataUris) {
+  const imgs = (dataUris || []).filter(Boolean);
+  const label = String(text || '').trim();
+  if (!imgs.length) return label;
+  const parts = [];
+  if (label) parts.push({ type: 'text', text: label });
+  for (const url of imgs.slice(0, 4)) parts.push({ type: 'image_url', image_url: { url } });
+  return parts;
+}
+
+// Copy a picked/camera image into the app's persistent documents folder so
+// its URI survives restarts (picker URIs point at the cleared cache).
+export async function persistImageUri(uri) {
+  try {
+    if (!uri || /^(data:|https?:)/i.test(String(uri))) return uri;
+    if (!FileSystem.documentDirectory) return uri;
+    const dir = FileSystem.documentDirectory + 'sixminds-media/';
+    try { await FileSystem.makeDirectoryAsync(dir, { intermediates: true }); } catch (e) {}
+    const extMatch = String(uri).split('?')[0].match(/\.([a-z0-9]+)$/i);
+    const ext = extMatch ? extMatch[1].toLowerCase() : 'jpg';
+    const dest = `${dir}img_${Date.now()}_${Math.floor(Math.random() * 1000000)}.${ext}`;
+    await FileSystem.copyAsync({ from: String(uri), to: dest });
+    return dest;
+  } catch (e) {
+    return uri;
+  }
 }
 
 // ===================== IMAGE CLARITY GATE =====================
@@ -1740,10 +1810,10 @@ export async function editImage(prompt, dataUri, signal) {
   throw new Error('Design editing is unavailable right now — try again shortly.');
 }
 
-// Read a picked photo as a base64 data URI for the edit endpoint.
+// Read a picked photo as a base64 data URI (correct MIME from extension).
 export async function fileToDataUri(uri) {
   const b64 = await FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 });
-  return 'data:image/jpeg;base64,' + b64;
+  return `data:${imageMimeForUri(uri)};base64,` + b64;
 }
 
 export { isUsageLimitRes, isAuthRequiredRes };

@@ -29,6 +29,7 @@ const {
   mergeMemories, selectRelevantMemories, memoryContextFromList,
   evaluateReply, pickReasoningTier, applyFlyerStyleGuide, pickFlyerDimensions,
   extractRequestContext, evaluateSimpleMath, shouldWebSearch, extractSearchQuery,
+  userContentWithImages, messageImageUris, latestImageMessage, imageMimeForUri, isSupportedImageUri,
 } = M;
 
 const suites = {};
@@ -299,6 +300,30 @@ check('web-search', '"search all about BlueBrands" classifies RESEARCH',
   classifyIntent('search all about BlueBrands', [], null, 'chat').decision === 'RESEARCH');
 check('web-search', 'BlueBrands info request routes to research',
   autoConfigureRequest('find information about BlueBrands', [], null, 'chat').reason === 'research_intent');
+
+// ---------- Vision content helpers (image understanding architecture) ----------
+check('vision', 'text-only content stays a plain string', userContentWithImages('hello', []) === 'hello');
+const vc = userContentWithImages('Describe this', ['data:image/jpeg;base64,AAA', 'data:image/png;base64,BBB']);
+check('vision', 'multimodal parts built (text + 2 images)',
+  Array.isArray(vc) && vc.length === 3 && vc[0].type === 'text' && vc[1].type === 'image_url' && vc[2].image_url.url.includes('BBB'));
+check('vision', 'multi-attach URIs read from message', JSON.stringify(messageImageUris({ attachmentUris: ['a', 'b'] })) === JSON.stringify(['a', 'b']));
+check('vision', 'single attach URI read from message', JSON.stringify(messageImageUris({ attachmentUri: 'x.jpg' })) === JSON.stringify(['x.jpg']));
+check('vision', 'no attach -> empty list', messageImageUris({ text: 'hi' }).length === 0);
+check('vision', 'latest image message wins (active context)',
+  latestImageMessage([
+    { role: 'user', text: 'first', attachmentUri: 'one.jpg' },
+    { role: 'assistant', text: 'ok' },
+    { role: 'user', text: 'second', attachmentUris: ['two.jpg', 'three.jpg'] },
+  ]).uris.length === 2);
+check('vision', 'mime detection png/webp/heic/jpeg',
+  imageMimeForUri('a/b.PNG') === 'image/png' && imageMimeForUri('x.webp') === 'image/webp' && imageMimeForUri('x.heic') === 'image/heic' && imageMimeForUri('x.jpg') === 'image/jpeg');
+check('vision', 'unsupported type rejected (pdf)', isSupportedImageUri('doc.pdf') === false && isSupportedImageUri('photo.png') === true);
+check('vision', 'OCR request with attachment -> file_analysis',
+  classifyIntent('Extract all visible text from this image', [], { uri: 'file:///x.jpg' }, 'chat').intent === 'file_analysis');
+check('vision', 'compare two images with attachment -> file_analysis',
+  classifyIntent('Compare these two images', [], { uri: 'file:///x.jpg' }, 'chat').intent === 'file_analysis');
+check('vision', 'imitate flyer with attachment -> image_edit (visual reference)',
+  classifyIntent('Imitate this flyer', [], { uri: 'file:///x.jpg' }, 'chat').intent === 'image_edit');
 
 // ---------- Report (quality scoring over deterministic engines) ----------
 console.log('\n===== LIX INTELLIGENCE EVALUATION =====');
