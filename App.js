@@ -1008,10 +1008,23 @@ function AppShell() {
         if (memCtx) history.splice(olderTranscript ? 1 : 0, 0, { role: 'system', content: memCtx });
       } catch (e) {}
       const siteInfo = await Ai.fetchSiteInfo(text, signal);
-      if (siteInfo.text) {
+      let liveText = siteInfo.text || '';
+      let liveUrls = siteInfo.urls || [];
+      let liveIsSearch = false;
+      if (!liveText && Ai.shouldWebSearch(text, route && route.intent)) {
+        setBusyFor(convId, 'Searching the web…');
+        try {
+          const ds = await Ai.deepSearch(text, signal);
+          if (ds && ds.text) { liveText = ds.text; liveUrls = ds.urls; liveIsSearch = true; }
+        } catch (e) {}
+        setBusyFor(convId, 'Thinking…');
+      }
+      if (liveText) {
         history.splice(olderTranscript ? 1 : 0, 0, {
           role: 'system',
-          content: `WEBSITE CONTENT FETCHED LIVE for this turn from ${siteInfo.urls.join(', ')}:\n${siteInfo.text}\n\nUse only these fetched facts for any names, dates, prices, contact details or claims about this website or organisation. Do not invent details that are not above, and mention the source URL when you use the information.`,
+          content: liveIsSearch
+            ? `WEB RESEARCH FETCHED LIVE for this turn (web search + deep fetch of trusted sources):\n${liveText}\n\nUse ONLY these fetched facts for claims about companies, prices, people, organisations or current events. Cite the source URLs you actually use. Prefer the sources marked [trusted source] and info from fetched pages over snippets. If the fetched material does not answer the question, say so plainly instead of guessing — never invent details, fees, dates or statistics that are not above.`
+            : `WEBSITE CONTENT FETCHED LIVE for this turn from ${liveUrls.join(', ')}:\n${liveText}\n\nUse only these fetched facts for any names, dates, prices, contact details or claims about this website or organisation. Do not invent details that are not above, and mention the source URL when you use the information.`,
         });
       }
       const streamingId = uid();

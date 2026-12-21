@@ -790,6 +790,141 @@ app.post('/api/site-info', auth, async (req, res) => {
   res.json({ results });
 });
 
+// ---- Web search (deep-search source): Brave results, trusted-ranked ----
+const SEARCH_TRUSTED = ['wikipedia.org', 'bbc.com', 'reuters.com', 'apnews.com', 'theguardian.com', 'herald.co.zw', 'newsday.co.zw', 'chronicle.co.zw', 'techzim.co.zw', 'zimlive.com', 'itweb.co.za', 'techcentral.co.za'];
+const SEARCH_DEPRIORITIZE = ['facebook.com', 'twitter.com', 'x.com', 'instagram.com', 'tiktok.com', 'reddit.com', 'quora.com', 'linkedin.com'];
+function searchTrustScore(urlStr, queryTokens) {
+  let host = '';
+  try { host = new URL(urlStr).hostname.toLowerCase().replace(/^www\./, ''); } catch (e) { return -50; }
+  let score = 0;
+  const brandTokens = (queryTokens || []).filter((w) => w.length > 3 && !['about', 'from', 'with', 'tell', 'find', 'search', 'information'].includes(w));
+  if (brandTokens.some((w) => host.includes(w))) score += 60;
+  if (host.endsWith('.gov.zw') || host.includes('.gov.') || host.endsWith('.gov')) score += 40;
+  if (SEARCH_TRUSTED.some((d) => host === d || host.endsWith('.' + d))) score += 30;
+  if (SEARCH_DEPRIORITIZE.some((d) => host === d || host.endsWith('.' + d))) score -= 25;
+  return score;
+}
+function decodeSearchEntities(s) {
+  return String(s || '').replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
+}
+async function resolveSearchRedirect(goUrl) {
+  try {
+    const r = await fetch(goUrl, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(8000),
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SixMindsBot/1.0)' },
+    });
+    try { if (r.body && r.body.cancel) await r.body.cancel(); } catch (e) {}
+    const finalUrl = r.url || goUrl;
+    assertPublicHttpUrl(new URL(finalUrl));
+    return finalUrl;
+  } catch (e) {
+    return goUrl;
+  }
+}
+app.post('/api/web-search', auth, async (req, res) => {
+  const query = String(req.body?.query || '').trim().slice(0, 200);
+  if (query.length < 2) return res.status(400).json({ error: 'Provide a search query.' });
+  const results = [];
+  const searchUA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+  const stripTags = (s) => decodeSearchEntities(String(s || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+  const seenUrls = new Set();
+  const pushResult = (item) => {
+    if (!item || !/^https?:\/\//i.test(item.url || '')) return;
+    const key = item.url.toLowerCase();
+    if (seenUrls.has(key)) return;
+    seenUrls.add(key);
+    results.push(item);
+  };
+  // 1) DuckDuckGo HTML results (uddg redirect params decode to real links)
+  try {
+    const r = await fetch('https://html.duckduckgo.com/html/?q=' + encodeURIComponent(query), {
+      signal: AbortSignal.timeout(15000),
+      headers: { 'User-Agent': searchUA, Accept: 'text/html,application/xhtml+xml,text/plain;q=0.8' },
+    });
+    if (r.ok) {
+      const html = await r.text();
+      const chunks = html.split('result__a');
+      for (const chunk of chunks.slice(1, 11)) {
+        const hrefMatch = chunk.match(/href="[^"]*?[?&]uddg=([^&"]+)/);
+        if (!hrefMatch) continue;
+        let realUrl = '';
+        try { realUrl = decodeSearchEntities(decodeURIComponent(hrefMatch[1])); } catch (e) { continue; }
+        const titleMatch = chunk.match(/>([\s\S]*?)<\/a>/);
+        const snipMatch = chunk.match(/result__snippet[^>]*>([\s\S]*?)<\/a>/);
+        pushResult({
+          title: stripTags(titleMatch && titleMatch[1] ? titleMatch[1] : '').slice(0, 160) || realUrl,
+          url: realUrl,
+          snippet: stripTags(snipMatch && snipMatch[1] ? snipMatch[1] : '').slice(0, 400),
+          source: '',
+        });
+      }
+    }
+  } catch (e) { /* next source */ }
+  // 2) Brave results (fallback when DDG found nothing; may rate-limit)
+  if (!results.length) {
+    try {
+      const url = 'https://search.brave.com/search?q=' + encodeURIComponent(query) + '&source=web';
+      const r = await fetch(url, {
+        signal: AbortSignal.timeout(15000),
+        headers: { 'User-Agent': searchUA, Accept: 'text/html,application/xhtml+xml,text/plain;q=0.8' },
+      });
+      if (r.ok) {
+        const html = await r.text();
+        const chunks = html.split('result-body');
+        for (const chunk of chunks.slice(1, 10)) {
+          const hrefMatch = chunk.match(/href="(\/go\/v1\/[^"]+|https?:\/\/[^"]+)"/);
+          const titleMatch = chunk.match(/class="title[^"]*"[^>]*title="([^"]+)"/) || chunk.match(/<div class="title[^>]*>([\s\S]*?)<\/div>/);
+          const snipMatch = chunk.match(/generic-snippet[\s\S]*?<div class="content[^>]*>([\s\S]*?)<\/div>/);
+          const srcMatch = chunk.match(/site-name-content[^>]*><div[^>]*>([^<]+)<\/div>/);
+          if (!hrefMatch) continue;
+          const goUrl = hrefMatch[1].startsWith('/') ? 'https://search.brave.com' + hrefMatch[1] : hrefMatch[1];
+          pushResult({
+            title: decodeSearchEntities((titleMatch && titleMatch[1] ? titleMatch[1] : '').replace(/<[^>]+>/g, ' ')).trim() || decodeSearchEntities(srcMatch && srcMatch[1] ? srcMatch[1] : '').trim() || 'Result',
+            url: goUrl,
+            snippet: stripTags(snipMatch && snipMatch[1] ? snipMatch[1] : '').slice(0, 400),
+            source: decodeSearchEntities(srcMatch && srcMatch[1] ? srcMatch[1] : '').trim(),
+          });
+        }
+      }
+    } catch (e) { /* fall through to instant-answer fallback */ }
+  }
+  if (!results.length) {
+    try {
+      const r = await fetch('https://api.duckduckgo.com/?q=' + encodeURIComponent(query) + '&format=json&no_html=1&skip_disambig=1', {
+        signal: AbortSignal.timeout(10000),
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SixMindsBot/1.0)' },
+      });
+      if (r.ok) {
+        const d = await r.json();
+        const abs = String(d.AbstractText || '').trim();
+        const absUrl = String(d.AbstractURL || '').trim();
+        if (abs && absUrl) results.push({ title: String(d.Heading || query), url: absUrl, snippet: abs.slice(0, 400), source: String(d.AbstractSource || 'DuckDuckGo') });
+        const rel = Array.isArray(d.RelatedTopics) ? d.RelatedTopics : [];
+        for (const it of rel.slice(0, 4)) {
+          if (it && it.FirstURL && it.Text) results.push({ title: String(it.Text).split(' - ')[0].slice(0, 120), url: String(it.FirstURL), snippet: String(it.Text).slice(0, 400), source: String(it.Name || 'DuckDuckGo') });
+        }
+      }
+    } catch (e) { /* no results */ }
+  }
+  if (!results.length) return res.json({ query, results: [] });
+  const top = results.slice(0, 8);
+  await Promise.all(top.map(async (item) => {
+    if (/search\.brave\.com\/go\//.test(item.url)) item.url = await resolveSearchRedirect(item.url);
+  }));
+  const tokens = query.toLowerCase().match(/[a-z0-9]+/g) || [];
+  const seen = new Set();
+  const ranked = top
+    .map((item, idx) => ({ ...item, _score: searchTrustScore(item.url, tokens), _idx: idx }))
+    .filter((item) => { if (seen.has(item.url)) return false; seen.add(item.url); return true; })
+    .sort((a2, b2) => (b2._score - a2._score) || (a2._idx - b2._idx))
+    .slice(0, 8)
+    .map((item) => { const { _score, _idx, ...rest } = item; return { ...rest, trusted: _score >= 25 }; });
+  res.json({ query, results: ranked });
+});
+
 app.post('/api/auth/register', async (req, res) => {
   const name = String(req.body?.name || '').trim().slice(0, 80);
   const email = String(req.body?.email || '').trim().toLowerCase();

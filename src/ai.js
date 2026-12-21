@@ -703,7 +703,7 @@ export function classifyIntent(text, history, attachment, currentMode) {
   if (attachment && attachment.uri && /\b(analyse|analyze|summarise|summarize|read|explain|look at|what is in|describe)\b/i.test(t)) {
     return { intent: 'file_analysis', subtype: 'multimodal', decision: 'EXECUTE', specialist: 'analyst', subject: t, missingOptional };
   }
-  if (/\b(trending|latest|current(ly)?|today|tonight|this week|news|weather|prices?\s+(?:now|today)|rankings?|charts?|top\s+songs?|happening now)\b/i.test(t)) {
+  if (/\b(trending|latest|current(ly)?|today|tonight|this week|news|weather|rankings?|charts?|top\s+songs?|prices?\s+(?:now|today)|deep[- ]search|search|research|look\s?up|find information|information about|all about|everything about)\b/i.test(t)) {
     return { intent: 'research', subtype: 'live_information', decision: 'RESEARCH', specialist: 'researcher', subject: t, missingOptional };
   }
   if (/\b(build|create|make|develop)\s+(a|an|the|my)?\s*(full|complete)?\s*(school\s+|management\s+)?(e-?commerce|app|application|website|web app|system|platform|management system)\b/i.test(t)) {
@@ -948,6 +948,57 @@ export function evaluateSimpleMath(text) {
     };
   }
   return null;
+}
+
+// ===================== WEB SEARCH / DEEP SEARCH =====================
+export function extractSearchQuery(text) {
+  let q = String(text || '').trim();
+  q = q.replace(/^(please\s+)?(deep[- ]search|search|research|find|look\s?up|google|browse|tell me|give me|get me|show me)\b\s*/i, '');
+  q = q.replace(/^(for|about|information about|info about|all about|everything about|details about)\b\s*/i, '');
+  q = q.replace(/\b(from trusted sources|everywhere|all over|right now)\s*\.?\s*$/i, '').trim();
+  return (q || String(text || '').trim()).slice(0, 160);
+}
+export function shouldWebSearch(text, intentInfo) {
+  const t = String(text || '');
+  if (!t.trim()) return false;
+  if (intentInfo && intentInfo.decision === 'RESEARCH') return true;
+  if (/\b(deep[- ]search|search|research|look\s?up|browse the web|search the web)\b/i.test(t)) return true;
+  if (/\b(find|tell me|give me|get)\b[^.\n]{0,30}\b(information|info|details|out)\b/i.test(t)) return true;
+  if (/\b(information|info|everything|all)\s+about\b/i.test(t)) return true;
+  if (/\b(who is|what is|tell me about)\b[^.\n]{0,50}\b(company|business|brand|organisation|organization|university)\b/i.test(t)) return true;
+  return false;
+}
+export async function searchWeb(query, signal) {
+  const deadline = makeDeadline(signal, 25000, 'web search');
+  try {
+    const r = await request(state.base + '/api/web-search', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ query }),
+      signal: deadline.signal,
+    });
+    if (!r.ok) return [];
+    const d = await r.json().catch(() => ({}));
+    return Array.isArray(d.results) ? d.results : [];
+  } catch (e) {
+    return [];
+  } finally {
+    deadline.dispose();
+  }
+}
+// Deep search: web search, then fetch the full text of the top trusted
+// sources so the answer is grounded in real pages, not just snippets.
+export async function deepSearch(text, signal) {
+  const query = extractSearchQuery(text);
+  if (!query) return { query: '', urls: [], results: [], text: '' };
+  const results = await searchWeb(query, signal);
+  if (!results.length) return { query, urls: [], results: [], text: '' };
+  const urls = results.map((r) => r.url).filter(Boolean);
+  const site = await fetchSiteInfo(urls.slice(0, 3).join(' '), signal);
+  const lines = results.slice(0, 6).map((r, i) => `${i + 1}. ${r.title} — ${r.url}${r.trusted ? ' [trusted source]' : ''}\n   ${r.snippet || ''}`);
+  const combined = `WEB SEARCH RESULTS for "${query}" (trusted sources ranked first):\n${lines.join('\n')}`
+    + (site.text ? `\n\nDEEP FETCH — full text from the top sources:\n${site.text}` : '');
+  return { query, urls, results, text: combined.slice(0, 18000) };
 }
 
 // ===================== IMAGE CLARITY GATE =====================

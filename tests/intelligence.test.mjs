@@ -28,7 +28,7 @@ const {
   classifyIntent, autoConfigureRequest, extractMemoriesFromText,
   mergeMemories, selectRelevantMemories, memoryContextFromList,
   evaluateReply, pickReasoningTier, applyFlyerStyleGuide, pickFlyerDimensions,
-  extractRequestContext, evaluateSimpleMath,
+  extractRequestContext, evaluateSimpleMath, shouldWebSearch, extractSearchQuery,
 } = M;
 
 const suites = {};
@@ -277,6 +277,28 @@ check('brand-memory', 'stored Bluebrands identity reapplied to later flyer', bra
 check('brand-memory', 'brand hex profile present (#38BDF8)', brandStyled.includes('#38BDF8'));
 check('brand-memory', '"remember my company is BlueBrands" captured',
   extractMemoriesFromText('Remember that my company is called BlueBrands and our main colour is sky blue').some((x) => x.text.includes('BlueBrands')));
+
+// ---------- Web search triggers (search / deep search everything asked) ----------
+check('web-search', '"find information about bluebrands" triggers search',
+  shouldWebSearch('find information about bluebrands', classifyIntent('find information about bluebrands', [], null, 'chat')) === true);
+check('web-search', '"search all about BlueBrands" triggers search',
+  shouldWebSearch('search all about BlueBrands Zimbabwe', classifyIntent('search all about BlueBrands Zimbabwe', [], null, 'chat')) === true);
+check('web-search', '"deep search everything about this company" triggers search',
+  shouldWebSearch('deep search everything about this company', classifyIntent('deep search everything about this company', [], null, 'chat')) === true);
+check('web-search', 'plain explanation question does not search',
+  shouldWebSearch('what is photosynthesis', classifyIntent('what is photosynthesis', [], null, 'chat')) === false);
+check('web-search', 'greeting does not search',
+  shouldWebSearch('hi there', classifyIntent('hi there', [], null, 'chat')) === false);
+check('web-search', 'query extraction strips command phrases',
+  extractSearchQuery('find information about bluebrands') === 'bluebrands');
+check('web-search', 'query extraction keeps the subject',
+  /fuel prices/.test(extractSearchQuery('search the web for current fuel prices Zimbabwe')));
+check('web-search', 'query extraction strips trailing trusted-sources phrase',
+  extractSearchQuery('deep search everything about BlueBrands from trusted sources') === 'BlueBrands');
+check('web-search', '"search all about BlueBrands" classifies RESEARCH',
+  classifyIntent('search all about BlueBrands', [], null, 'chat').decision === 'RESEARCH');
+check('web-search', 'BlueBrands info request routes to research',
+  autoConfigureRequest('find information about BlueBrands', [], null, 'chat').reason === 'research_intent');
 
 // ---------- Report (quality scoring over deterministic engines) ----------
 console.log('\n===== LIX INTELLIGENCE EVALUATION =====');
