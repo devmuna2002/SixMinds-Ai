@@ -30,6 +30,7 @@ const {
   evaluateReply, pickReasoningTier, applyFlyerStyleGuide, pickFlyerDimensions,
   extractRequestContext, evaluateSimpleMath, shouldWebSearch, extractSearchQuery,
   userContentWithImages, messageImageUris, latestImageMessage, imageMimeForUri, isSupportedImageUri,
+  capImagePrompt,
 } = M;
 
 const suites = {};
@@ -324,6 +325,14 @@ check('vision', 'compare two images with attachment -> file_analysis',
   classifyIntent('Compare these two images', [], { uri: 'file:///x.jpg' }, 'chat').intent === 'file_analysis');
 check('vision', 'imitate flyer with attachment -> image_edit (visual reference)',
   classifyIntent('Imitate this flyer', [], { uri: 'file:///x.jpg' }, 'chat').intent === 'image_edit');
+
+// ---------- Image prompt capping (long fetched-facts prompts must not blow URL limits) ----------
+const longPrompt = 'Design a cooperative business flier about Bluebrands.co.zw\n' + 'FACT '.repeat(3000) + 'STYLEGUIDE-TAIL';
+const capped = capImagePrompt(longPrompt);
+check('prompt-cap', 'over-long prompt capped to 6500 chars', capped.length <= 6500);
+check('prompt-cap', 'head (user brief) preserved', capped.startsWith('Design a cooperative business flier'));
+check('prompt-cap', 'tail (style guide) preserved', capped.endsWith('STYLEGUIDE-TAIL'));
+check('prompt-cap', 'short prompt untouched', capImagePrompt('a small bakery flier') === 'a small bakery flier');
 
 // ---------- Report (quality scoring over deterministic engines) ----------
 console.log('\n===== LIX INTELLIGENCE EVALUATION =====');

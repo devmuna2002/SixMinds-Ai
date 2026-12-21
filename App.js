@@ -952,7 +952,7 @@ function AppShell() {
           if (bits.length) brandMemoryLine = bits.slice(-4).join('; ');
         } catch (e) {}
         const baseImgPrompt = site.text
-          ? `${route.prompt}\n\nMANDATORY FACTS fetched live from ${site.urls.join(', ')} — use ONLY these real details for names, dates, times, venue, theme and contact info. Do NOT invent any detail that is not in this fetched text; omit missing details instead:\n${site.text}`
+          ? `${route.prompt}\n\nMANDATORY FACTS fetched live from ${site.urls.join(', ')} — use ONLY these real details for names, dates, times, venue, theme and contact info. Do NOT invent any detail that is not in this fetched text; omit missing details instead:\n${site.text.slice(0, 2200)}`
           : route.prompt;
         const imgPrompt = brandMemoryLine
           ? `${baseImgPrompt}\n\nKnown user brand/business context (apply established branding silently): ${brandMemoryLine}`

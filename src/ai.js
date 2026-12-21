@@ -1637,6 +1637,19 @@ export function applyFlyerStyleGuide(prompt, dims) {
 }
 
 
+// Image prompts travel in a GET URL (backend proxy + provider), so total
+// length must stay well under HTTP header/URL limits (~16KB). Fetched-site
+// facts appended by the caller can push prompts past that and every
+// attempt then fails — cap by keeping the head (user brief) and tail
+// (style-guide blocks) while trimming the middle.
+export function capImagePrompt(prompt, maxChars = 6500) {
+  const s = String(prompt || '');
+  if (s.length <= maxChars) return s;
+  const head = Math.floor(maxChars * 0.45);
+  const tail = maxChars - head - 1;
+  return s.slice(0, head) + ' ' + s.slice(-tail);
+}
+
 // Download one generated image through our proxy (auth + key headers ride along).
 // Native: expo-file-system downloadAsync -> local file URI.
 // Web: fetch blob -> object URL.
@@ -1704,7 +1717,7 @@ export async function generateImage(prompt, opts) {
   const dims = pickFlyerDimensions(prompt, opts);
   const w = dims.width;
   const h = dims.height;
-  const styledPrompt = opts.skipStyleGuide ? prompt : applyFlyerStyleGuide(prompt, dims);
+  const styledPrompt = capImagePrompt(opts.skipStyleGuide ? prompt : applyFlyerStyleGuide(prompt, dims));
   const seed = opts.seed != null ? opts.seed : Math.floor(Math.random() * 999999);
   const model = opts.model || pickImageModel(prompt);
   const fmt = (opts.format === 'png' || opts.format === 'jpg') ? opts.format : preferredImageFormat(prompt);
@@ -1760,7 +1773,7 @@ export async function generateImage(prompt, opts) {
       err.status = out.status;
       throw err;
     }
-    const err = new Error(`Image generation is unavailable right now. Please tap Try again shortly.`);
+    const err = new Error(`Image generation failed${lastStatus ? ` (HTTP ${lastStatus})` : ''}. Please tap Try again shortly.`);
     err.status = lastStatus;
     throw err;
   };
@@ -1775,7 +1788,7 @@ export async function generateImage(prompt, opts) {
     if (canRetry && backup !== model) {
       try { return await attempt(backup); } catch (e2) {
         if (e2 && (e2.usageLimit || e2.authExpired || e2.name === 'AbortError' || e2.network)) throw e2;
-        throw new Error(`Image generation is unavailable right now. Please tap Try again shortly.`);
+        throw new Error(`Image generation failed${(e2 && e2.status) || (e && e.status) ? ` (HTTP ${(e2 && e2.status) || (e && e.status)})` : ''}. Please tap Try again shortly.`);
       }
     }
     throw e;
