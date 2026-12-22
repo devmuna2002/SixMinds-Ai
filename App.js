@@ -23,7 +23,7 @@ import {
 } from 'react-native';
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
-import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -299,6 +299,15 @@ function FileBadge({ format, size = 48 }) {
     <View style={{ width: size, height: size, borderRadius: 12, backgroundColor: b.bg, alignItems: 'center', justifyContent: 'center' }}>
       <Text style={{ color: '#ffffff', fontWeight: '800', fontSize: b.fontSize || 20 }}>{b.label}</Text>
     </View>
+  );
+}
+function PinIcon({ size = 15, color = '#60a5fa' }) {
+  return (
+    <Image
+      source={require('./assets/pin-thumbtack.png')}
+      style={{ width: size, height: size, tintColor: color }}
+      contentFit="contain"
+    />
   );
 }
 const fileBrandName = (fmt) => (FILE_BRANDS[String(fmt || '').toLowerCase()] || {}).name || 'File';
@@ -4842,7 +4851,7 @@ function AppShell() {
                   </View>
                   <View style={{ flex: 1 }}>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      {nb.pinned && <MaterialCommunityIcons name="pin" size={15} color="#60a5fa" />}
+                      {nb.pinned && <PinIcon size={15} />}
                       <Text style={styles.nbListTitle} numberOfLines={1}>{nb.title}</Text>
                     </View>
                     <Text style={styles.nbListSub}>{`${(nb.sources || []).length} sources · ${tpl.title}`}</Text>
@@ -5570,7 +5579,7 @@ function AppShell() {
                   style={styles.refNavRow}
                 >
                   {nb.pinned
-                    ? <MaterialCommunityIcons name="pin" size={22} color="#60a5fa" style={{ width: 40 }} />
+                    ? <View style={{ width: 40, alignItems: 'center' }}><PinIcon size={21} /></View>
                     : <Ionicons name="journal-outline" size={22} color="#e4e4e7" style={{ width: 40 }} />}
                   <Text style={styles.refNavLabel} numberOfLines={1}>{nb.title}</Text>
                 </Pressable>
@@ -5606,7 +5615,7 @@ function AppShell() {
                     <Text style={[styles.refConvTitle, { flex: 1 }, isActive && { color: '#ffffff' }]} numberOfLines={1}>
                       {c.title || 'New chat'}
                     </Text>
-                    {!!c.pinned && <MaterialCommunityIcons name="pin" size={15} color="#60a5fa" />}
+                    {!!c.pinned && <PinIcon size={15} />}
                     {isBusy ? (
                       <ActivityIndicator size="small" color="#ffffff" />
                     ) : null}
