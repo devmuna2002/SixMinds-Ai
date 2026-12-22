@@ -1842,6 +1842,380 @@ app.post('/api/transcribe', auth, uploadAudio.single('file'), async (req, res) =
   }
 });
 
+// ---- LIX Edu: African curriculum intelligence + teacher resource engines ----
+// Curriculum honesty rule: seeded framework/topic records are PROVISIONAL
+// until an official syllabus document is ingested and verified. Generated
+// resources always carry that status in their QA metadata — never claim
+// official alignment without verified supporting material.
+db.exec(`
+CREATE TABLE IF NOT EXISTS edu_countries (
+  name TEXT PRIMARY KEY, framework TEXT, authority TEXT, verification_status TEXT NOT NULL DEFAULT 'unverified'
+);
+CREATE TABLE IF NOT EXISTS edu_topics (
+  id TEXT PRIMARY KEY, country TEXT NOT NULL, level TEXT, grade TEXT, subject TEXT NOT NULL,
+  strand TEXT, topic TEXT NOT NULL, subtopic TEXT, objectives TEXT,
+  source_document TEXT, version TEXT, authority TEXT, verification_status TEXT NOT NULL DEFAULT 'provisional',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS edu_resources (
+  id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL, job_id TEXT,
+  country TEXT, grade_level TEXT, grade TEXT, subject TEXT, term TEXT,
+  verification_status TEXT, qa_warnings TEXT, artifact_ids TEXT, created_at TEXT NOT NULL
+);`);
+const EDU_COUNTRY_SEED = [
+  ['Zimbabwe', 'ZIMSEC / Ministry of Primary and Secondary Education', 'Ministry of Primary and Secondary Education'],
+  ['South Africa', 'CAPS', 'Department of Basic Education'],
+  ['Zambia', 'Zambia Education Curriculum Framework', 'Ministry of Education'],
+  ['Botswana', 'Botswana National Curriculum', 'Ministry of Education and Skills Development'],
+  ['Kenya', 'CBC', 'Kenya Institute of Curriculum Development'],
+  ['Uganda', 'NCDC Curriculum', 'National Curriculum Development Centre'],
+  ['Tanzania', 'TIE Curriculum', 'Tanzania Institute of Education'],
+  ['Ghana', 'NaCCA Curriculum', 'National Council for Curriculum and Assessment'],
+  ['Nigeria', 'National Curriculum Framework', 'Nigerian Educational Research and Development Council'],
+  ['Malawi', 'Malawi National Curriculum', 'Malawi Institute of Education'],
+];
+for (const [name, framework, authority] of EDU_COUNTRY_SEED) {
+  db.prepare('INSERT OR IGNORE INTO edu_countries(name,framework,authority,verification_status) VALUES(?,?,?,?)')
+    .run(name, framework, authority, 'unverified');
+}
+const EDU_TOPIC_SEED = [
+  // [level, grade, subject, strand, topic, subtopic, objectives]
+  ['Primary', 'Grade 5', 'Mathematics', 'Number Concepts', 'Whole numbers', 'Reading, writing and ordering numbers to 100 000', 'Identify, read, write and compare whole numbers'],
+  ['Primary', 'Grade 5', 'Mathematics', 'Number Concepts', 'Place value', 'Units, tens, hundreds, thousands and ten-thousands', 'Explain place value and round numbers'],
+  ['Primary', 'Grade 5', 'Mathematics', 'Number Operations', 'Addition', 'Addition of multi-digit numbers', 'Solve addition problems accurately'],
+  ['Primary', 'Grade 5', 'Mathematics', 'Number Operations', 'Subtraction', 'Subtraction of multi-digit numbers', 'Apply subtraction methods to real-life problems'],
+  ['Primary', 'Grade 5', 'Mathematics', 'Number Operations', 'Multiplication', 'Multiplication by single- and two-digit numbers', 'Multiply whole numbers confidently'],
+  ['Primary', 'Grade 5', 'Mathematics', 'Number Operations', 'Division', 'Sharing and grouping', 'Divide whole numbers with remainders'],
+  ['Primary', 'Grade 5', 'Mathematics', 'Fractions', 'Fractions', 'Equivalent fractions and comparing fractions', 'Understand and compare fractions'],
+  ['Primary', 'Grade 5', 'Mathematics', 'Measurement', 'Length and mass', 'Standard units and conversions', 'Measure and convert units'],
+  ['Primary', 'Grade 4', 'Science', 'Materials and Energy', 'The water cycle', 'Evaporation, condensation and precipitation', 'Describe the stages of the water cycle'],
+  ['Primary', 'Grade 4', 'Science', 'Living Things', 'Plants', 'Parts of a plant and their functions', 'Identify plant parts and functions'],
+];
+{
+  const existing = db.prepare('SELECT COUNT(*) AS c FROM edu_topics').get();
+  if (!existing || existing.c === 0) {
+    const ins = db.prepare(`INSERT INTO edu_topics(id,country,level,grade,subject,strand,topic,subtopic,objectives,source_document,version,authority,verification_status,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    const now = new Date().toISOString();
+    EDU_TOPIC_SEED.forEach((r, i) => {
+      ins.run(`seed-zim-${i + 1}`, 'Zimbabwe', r[0], r[1], r[2], r[3], r[4], r[5], r[6],
+        'LIX provisional topic map — pending official syllabus verification', 'provisional-v1',
+        'Ministry of Primary and Secondary Education (unverified)', 'provisional', now);
+    });
+  }
+}
+const EDU_LEVELS = ['ECD', 'Primary', 'Secondary'];
+const EDU_GRADES_BY_LEVEL = {
+  ECD: ['ECD A', 'ECD B'],
+  Primary: ['Grade 1', 'Grade 2', 'Grade 3', 'Grade 4', 'Grade 5', 'Grade 6', 'Grade 7'],
+  Secondary: ['Form 1', 'Form 2', 'Form 3', 'Form 4', 'Form 5', 'Form 6'],
+};
+const EDU_SUBJECTS = ['Mathematics', 'English Language', 'Shona', 'Ndebele', 'Science', 'Social Studies', 'Heritage Studies', 'Agriculture', 'ICT', 'Physics', 'Chemistry', 'Biology', 'Geography', 'History', 'Business Studies'];
+
+app.get('/api/edu/curricula', auth, (req, res) => {
+  const countries = db.prepare('SELECT * FROM edu_countries ORDER BY name').all();
+  const country = String(req.query.country || 'Zimbabwe');
+  const grade = String(req.query.grade || '');
+  const subject = String(req.query.subject || '');
+  let topics = [];
+  try {
+    topics = db.prepare('SELECT * FROM edu_topics WHERE country=? AND (?=\'\' OR grade=?) AND (?=\'\' OR subject=?) ORDER BY grade, topic LIMIT 100')
+      .all(country, grade, grade, subject, subject);
+  } catch (e) { topics = []; }
+  res.json({
+    countries,
+    levels: EDU_LEVELS,
+    gradesByLevel: EDU_GRADES_BY_LEVEL,
+    subjects: EDU_SUBJECTS,
+    terms: [1, 2, 3],
+    topics,
+  });
+});
+
+function eduTopicsContext(edu) {
+  try {
+    const rows = db.prepare('SELECT * FROM edu_topics WHERE country=? AND grade=? AND subject=? ORDER BY topic LIMIT 24')
+      .all(edu.country || 'Zimbabwe', edu.grade || '', edu.subject || '');
+    if (!rows.length) return { text: '(No syllabus topics on file for this selection — content must be marked PROVISIONAL and generic.)', verified: false, rows: [] };
+    const verified = rows.some((r) => r.verification_status === 'verified');
+    const text = rows.map((r) => `- [${r.verification_status}] ${r.topic}${r.subtopic ? ': ' + r.subtopic : ''} — ${r.objectives || ''}`).join('\n');
+    return { text, verified: rows.every((r) => r.verification_status === 'verified'), rows };
+  } catch (e) {
+    return { text: '(curriculum lookup unavailable)', verified: false, rows: [] };
+  }
+}
+
+const EDU_SYSTEMS = {
+  scheme: 'You generate a scheme of work as JSON ONLY: {"title":string,"weeks":[{"week":number,"topic":string,"subtopics":string,"objectives":string,"competencies":string,"teacherActivities":string,"learnerActivities":string,"resources":string,"assessment":string,"remarks":string}]}. Produce EXACTLY the requested number of weeks, logically sequenced (foundations before dependent advanced topics). Use the supplied syllabus topics where available. Original content only.',
+  'lesson-plan': 'You generate ONE complete daily lesson plan as JSON ONLY: {"title":string,"previousKnowledge":string,"objectives":[string],"materials":[string],"stages":[{"stage":string,"duration":string,"teacherActivities":string,"learnerActivities":string}],"assessment":string,"conclusion":string,"homework":string,"reflection":string}. Stage durations must sum to the requested lesson duration. Age-appropriate, practical, locally available resources.',
+  exam: 'You generate an ORIGINAL practice examination as JSON ONLY: {"title":string,"instructions":[string],"sections":[{"name":string,"questions":[{"text":string,"marks":number,"type":string}]}]}. Question marks MUST sum exactly to the requested total marks. Questions must match the grade level and be unambiguous, with correct answers. This is a practice paper, never an official examination board paper.',
+  'marking-guide': 'You generate a marking guide as JSON ONLY: {"guide":[{"question":number,"answer":string,"marks":number,"working":string}]}. Cover EVERY question of the exam supplied, with correct answers, mark allocations that match the paper, working steps for calculations, and acceptable alternatives/partial credit where relevant.',
+  revision: 'You generate a revision pack as JSON ONLY: {"title":string,"sections":[{"heading":string,"paragraphs":[string],"bullets":[string],"table":{"headers":[string],"rows":[[string]]}}]}. Include key definitions, worked examples and practice questions WITH answers in the content (answers in a final Answers section).',
+  textbook: 'You generate structured textbook content as JSON ONLY: {"title":string,"subtitle":string,"chapters":[{"title":string,"explanation":string,"examples":[string],"activities":[string],"exercises":[string],"summary":string}],"glossary":[{"term":string,"meaning":string}],"answers":[string]}. Age-appropriate language, progressive difficulty, locally relevant African examples (markets, farming, local currencies, transport). Original content only.',
+  worksheet: 'You generate a learner worksheet as JSON ONLY: {"title":string,"instructions":[string],"sections":[{"heading":string,"bullets":[string]}]}. Each section is an activity with clear tasks/questions for learners to complete, suitable for printing with answer spaces implied.',
+};
+
+function eduSubstance(kind, content) {
+  if (!content || typeof content !== 'object') return { ok: false, reason: 'no structured content' };
+  if (kind === 'scheme') return Array.isArray(content.weeks) && content.weeks.length >= 2 ? { ok: true } : { ok: false, reason: 'too few teaching weeks' };
+  if (kind === 'lesson-plan') return Array.isArray(content.stages) && content.stages.length >= 2 ? { ok: true } : { ok: false, reason: 'lesson stages missing' };
+  if (kind === 'exam') return Array.isArray(content.sections) && content.sections.length ? { ok: true } : { ok: false, reason: 'no exam sections' };
+  if (kind === 'textbook') return Array.isArray(content.chapters) && content.chapters.length ? { ok: true } : { ok: false, reason: 'no chapters' };
+  if (kind === 'revision' || kind === 'worksheet') return Array.isArray(content.sections) && content.sections.length ? { ok: true } : { ok: false, reason: 'no sections' };
+  return { ok: true };
+}
+
+function eduDocContent(kind, content, edu) {
+  const head = `${edu.grade || ''} ${edu.subject || ''}`.trim();
+  const sub = [edu.country, edu.level, edu.term ? `Term ${edu.term}` : ''].filter(Boolean).join(' \u00b7 ');
+  if (kind === 'scheme') {
+    return {
+      title: content.title || `${head} Scheme of Work`,
+      subtitle: sub,
+      sections: [
+        { heading: 'Scheme Information', bullets: [
+          `School: ${edu.schoolName || '(school name)'}`,
+          `Teacher: ${edu.teacherName || '(teacher name)'}`,
+          `Country: ${edu.country || ''}`,
+          `Level: ${edu.level || ''}`,
+          `Grade/Form: ${edu.grade || ''}`,
+          `Subject: ${edu.subject || ''}`,
+          `Term: ${edu.term || ''}`,
+          `Teaching weeks: ${(content.weeks || []).length}`,
+        ] },
+        { heading: 'Term Scheme of Work', table: {
+          headers: ['Week', 'Topic', 'Learning Objectives', 'Teacher & Learner Activities', 'Assessment'],
+          rows: (content.weeks || []).map((w) => [
+            String(w.week ?? ''),
+            [w.topic, w.subtopics].filter(Boolean).join('\n'),
+            [w.objectives, w.competencies].filter(Boolean).join('\n'),
+            [w.teacherActivities, w.learnerActivities, w.resources].filter(Boolean).join(' | '),
+            w.assessment || '',
+          ]),
+        } },
+        { heading: 'Evaluation and Approval', paragraphs: ['Head of Department signature: __________________________', 'Date: ____________________', 'Remarks: ______________________________________________'] },
+      ],
+    };
+  }
+  if (kind === 'lesson-plan') {
+    return {
+      title: content.title || `${head} Lesson Plan`,
+      subtitle: sub,
+      sections: [
+        { heading: 'Lesson Information', bullets: [
+          `Subject: ${edu.subject || ''}`,
+          `Grade/Form: ${edu.grade || ''}`,
+          `Duration: ${edu.durationMinutes ? `${edu.durationMinutes} minutes` : ''}`,
+          `Previous knowledge: ${content.previousKnowledge || ''}`,
+        ] },
+        { heading: 'Learning Objectives', bullets: content.objectives || [] },
+        { heading: 'Lesson Stages', table: {
+          headers: ['Stage', 'Duration', 'Teacher Activities', 'Learner Activities'],
+          rows: (content.stages || []).map((s) => [String(s.stage || ''), String(s.duration || ''), String(s.teacherActivities || ''), String(s.learnerActivities || '')]),
+        } },
+        { heading: 'Teaching Materials', bullets: content.materials || [] },
+        { heading: 'Assessment and Conclusion', paragraphs: [content.assessment || '', content.conclusion || ''].filter(Boolean) },
+        { heading: 'Homework', bullets: content.homework ? [String(content.homework)] : [] },
+        { heading: 'Teacher Reflection', paragraphs: [content.reflection || 'To be completed after the lesson.'] },
+      ],
+    };
+  }
+  if (kind === 'exam') {
+    const sections = [{ heading: 'Candidate Information', bullets: [
+      'Name: ________________________________________',
+      'Class: __________________    Date: __________________',
+      `Time allowed: ${edu.durationMinutes ? `${edu.durationMinutes} minutes` : ''}`,
+    ] }];
+    if ((content.instructions || []).length) sections.push({ heading: 'Instructions', bullets: content.instructions });
+    for (const sec of content.sections || []) {
+      let qn = 1;
+      sections.push({
+        heading: sec.name || 'Questions',
+        paragraphs: (sec.questions || []).map((q) => `Q${qn++}. ${q.text}  [${Math.max(1, Math.round(Number(q.marks) || 1))} mark${Math.round(Number(q.marks) || 1) === 1 ? '' : 's'}]`),
+      });
+    }
+    return { title: content.title || `${head} Practice Examination`, subtitle: `${sub} \u00b7 Practice paper (AI-generated, not an official examination board paper)`, sections };
+  }
+  if (kind === 'marking-guide') {
+    return {
+      title: `${content.title || 'Marking Guide'}`,
+      subtitle: `${sub} \u00b7 Marking guide for the practice examination`,
+      sections: (content.guide || []).map((g) => ({
+        heading: `Question ${g.question} \u2014 ${Math.max(1, Math.round(Number(g.marks) || 1))} mark${Math.round(Number(g.marks) || 1) === 1 ? '' : 's'}`,
+        paragraphs: [String(g.answer || ''), g.working ? `Working: ${g.working}` : ''].filter(Boolean),
+      })),
+    };
+  }
+  if (kind === 'textbook') {
+    const sections = (content.chapters || []).map((ch) => ({
+      heading: ch.title || 'Chapter',
+      paragraphs: [ch.explanation || '', ...((ch.examples || []).map((e) => `Example: ${e}`))].filter(Boolean),
+      bullets: [...(ch.activities || []).map((a) => `Activity: ${a}`), ...(ch.exercises || []).map((e) => `Exercise: ${e}`)],
+    }));
+    sections.push({ heading: 'Chapter Summaries and Revision', paragraphs: (content.chapters || []).map((ch) => `${ch.title || 'Chapter'}: ${ch.summary || ''}`).filter((x) => x.trim().length > 12) });
+    sections.push({ heading: 'Glossary', bullets: (content.glossary || []).map((g) => `${g.term}: ${g.meaning}`) });
+    sections.push({ heading: 'Answers', bullets: content.answers || [] });
+    return { title: content.title || `${head} Textbook`, subtitle: content.subtitle || sub, sections };
+  }
+  if (kind === 'worksheet') {
+    return {
+      title: content.title || `${head} Worksheet`,
+      subtitle: sub,
+      sections: [
+        ...(content.instructions && content.instructions.length ? [{ heading: 'Instructions', bullets: content.instructions }] : []),
+        ...(content.sections || []),
+        { heading: 'Name: ______________________    Class: __________________', paragraphs: [''] },
+      ],
+    };
+  }
+  // revision
+  return { title: content.title || `${head} Revision Pack`, subtitle: sub, sections: content.sections || [] };
+}
+
+async function storeGenArtifact(userId, jobId, kind, ext, mime, buf, filename) {
+  const artId = 'art_' + randomUUID().slice(0, 12);
+  const userDir = path.join(GEN_STORAGE_DIR, String(userId));
+  fs.mkdirSync(userDir, { recursive: true });
+  const storagePath = path.join(userDir, `${artId}_${filename}`);
+  fs.writeFileSync(storagePath, buf);
+  db.prepare('INSERT INTO artifacts(id,user_id,job_id,filename,format,mime_type,storage_path,file_size,validation_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
+    .run(artId, userId, jobId, filename, ext, mime, storagePath, buf.length, 'passed', new Date().toISOString());
+  return { id: artId, filename, type: kind, format: ext, mime, size: buf.length, validation: 'passed', download_url: `/api/artifacts/${artId}/download` };
+}
+
+async function buildDocPair(userId, jobId, kind, docContent, baseSlug) {
+  const outs = [];
+  const docxBuf = await buildDocx(docContent);
+  const v1 = await validateGenBuffer('document', docxBuf);
+  if (!v1.ok) throw new Error(`DOCX validation failed (${v1.reason}).`);
+  outs.push(await storeGenArtifact(userId, jobId, kind, 'docx', genExtMime('document')[1], docxBuf, `${baseSlug}.docx`));
+  const pdfBuf = await buildPdf(docContent);
+  const v2 = await validateGenBuffer('pdf', pdfBuf);
+  if (!v2.ok) throw new Error(`PDF validation failed (${v2.reason}).`);
+  outs.push(await storeGenArtifact(userId, jobId, kind, 'pdf', 'application/pdf', pdfBuf, `${baseSlug}.pdf`));
+  return outs;
+}
+
+async function runEduResource(req, res, kind, systemKey) {
+  if (!requireConfiguredKey(res)) return;
+  if (!checkSpendingGuards(req.user, res)) return;
+  const quota = reserveUsage(req.user, 'chat');
+  if (!quota.ok) {
+    return res.status(429).set('X-Usage-Limit', '1').json({ success: false, error: 'Daily limit reached. Upgrade your plan for more generations.', limit: quota.limit, planLabel: quota.planLabel });
+  }
+  const prompt = String(req.body?.prompt || '').trim().slice(0, 4000);
+  const context = String(req.body?.context || '').slice(0, 6000);
+  const eduIn = (req.body && req.body.edu && typeof req.body.edu === 'object') ? req.body.edu : {};
+  const edu = {
+    country: String(eduIn.country || 'Zimbabwe').slice(0, 60),
+    level: String(eduIn.level || '').slice(0, 40),
+    grade: String(eduIn.grade || '').slice(0, 30),
+    subject: String(eduIn.subject || '').slice(0, 60),
+    term: eduIn.term ? String(eduIn.term).slice(0, 20) : '',
+    weeks: Math.max(1, Math.min(30, Number(eduIn.weeks) || 12)),
+    durationMinutes: Math.max(10, Math.min(600, Number(eduIn.durationMinutes) || 40)),
+    totalMarks: Math.max(5, Math.min(300, Number(eduIn.totalMarks) || 50)),
+    schoolName: String(eduIn.schoolName || '').slice(0, 80),
+    teacherName: String(eduIn.teacherName || '').slice(0, 80),
+  };
+  if (prompt.length < 3) return res.status(400).json({ success: false, error: 'Describe the teaching resource to create.' });
+  const jobId = 'job_' + randomUUID().slice(0, 12);
+  const nowIso = new Date().toISOString();
+  db.prepare('INSERT INTO generation_jobs(id,user_id,kind,status,prompt,created_at) VALUES(?,?,?,?,?,?)')
+    .run(jobId, req.user.id, 'edu:' + kind, 'processing', prompt.slice(0, 500), nowIso);
+  const refund = () => {
+    try { db.prepare("UPDATE usage SET count=MAX(0,count-1) WHERE user_id=? AND day=? AND kind='chat'").run(req.user.id, today()); } catch (e) {}
+  };
+  const topicCtx = eduTopicsContext(edu);
+  const warnings = [];
+  if (!topicCtx.verified) {
+    warnings.push('Provisional curriculum alignment: no verified syllabus on file for this selection — teacher review required before classroom use.');
+  }
+  const tokCap = kind === 'textbook' ? 8192 : 4096;
+  const baseUserMsg = `Request: ${prompt}\n\nCurriculum selection: country=${edu.country}, level=${edu.level}, grade=${edu.grade}, subject=${edu.subject}, term=${edu.term}, weeks=${edu.weeks}, durationMinutes=${edu.durationMinutes}, totalMarks=${edu.totalMarks}.\n\nSyllabus topics on file:\n${topicCtx.text}\n\nConversation context:\n${context || '(none)'}`
+    + (kind === 'scheme' ? `\nProduce EXACTLY ${edu.weeks} weekly rows.` : '')
+    + (kind === 'exam' ? `\nQuestion marks MUST sum to exactly ${edu.totalMarks} in total.` : '');
+  try {
+    let content;
+    try {
+      content = await callChatJson(EDU_SYSTEMS[systemKey], baseUserMsg, tokCap);
+    } catch (e1) {
+      content = await callChatJson(EDU_SYSTEMS[systemKey], baseUserMsg + '\n\nIMPORTANT: Reply with ONLY one valid JSON object. No markdown fences, no commentary.', tokCap);
+    }
+    let sub = eduSubstance(kind, content);
+    let examMarks = null;
+    if (kind === 'exam') {
+      examMarks = (content.sections || []).reduce((acc, s) => acc + (s.questions || []).reduce((x, q) => x + (Number(q.marks) || 0), 0), 0);
+      if (examMarks !== edu.totalMarks) sub = { ok: false, reason: `marks sum ${examMarks} != requested ${edu.totalMarks}` };
+    }
+    if (!sub.ok) {
+      content = await callChatJson(EDU_SYSTEMS[systemKey], baseUserMsg + `\n\nIMPORTANT: The previous attempt was invalid (${sub.reason}). Produce COMPLETE valid content now${kind === 'exam' ? ` with marks summing to exactly ${edu.totalMarks}` : ''}.`, tokCap);
+      sub = eduSubstance(kind, content);
+      if (kind === 'exam') {
+        examMarks = (content.sections || []).reduce((acc, s) => acc + (s.questions || []).reduce((x, q) => x + (Number(q.marks) || 0), 0), 0);
+        if (examMarks !== edu.totalMarks) sub = { ok: false, reason: `marks sum ${examMarks} != requested ${edu.totalMarks}` };
+      }
+      if (!sub.ok) throw new Error(`Generated content failed quality checks (${sub.reason}). Please add more detail to your request.`);
+    }
+    if (kind === 'exam') warnings.push('Practice examination generated by AI — not an official examination board paper. Verify answers before use.');
+
+    const artifacts = [];
+    if (kind === 'exam') {
+      const examDoc = eduDocContent('exam', content, edu);
+      artifacts.push(...await buildDocPair(req.user.id, jobId, kind, examDoc, genSlug(content.title || `${edu.grade}-${edu.subject}-exam`)));
+      const guideContent = await callChatJson(
+        EDU_SYSTEMS['marking-guide'],
+        `Exam paper JSON:\n${JSON.stringify(content).slice(0, 6000)}\n\nProduce the marking guide covering every question.`,
+        tokCap
+      );
+      const guideDoc = eduDocContent('marking-guide', { ...guideContent, title: `${content.title || 'Examination'} — Marking Guide` }, edu);
+      artifacts.push(...await buildDocPair(req.user.id, jobId, 'marking-guide', guideDoc, `${genSlug(content.title || 'exam')}-marking-guide`));
+    } else {
+      const docContent = eduDocContent(kind, content, edu);
+      artifacts.push(...await buildDocPair(req.user.id, jobId, kind, docContent, genSlug(content.title || `${edu.grade}-${edu.subject}-${kind}`)));
+    }
+
+    db.prepare('UPDATE generation_jobs SET status=?, completed_at=? WHERE id=?').run('completed', new Date().toISOString(), jobId);
+    const eduResId = 'edu_' + randomUUID().slice(0, 12);
+    try {
+      db.prepare('INSERT INTO edu_resources(id,user_id,kind,job_id,country,grade_level,grade,subject,term,verification_status,qa_warnings,artifact_ids,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(eduResId, req.user.id, kind, jobId, edu.country, edu.level, edu.grade, edu.subject, edu.term,
+          topicCtx.verified ? 'verified' : 'provisional', JSON.stringify(warnings), JSON.stringify(artifacts.map((a) => a.id)), nowIso);
+    } catch (e) { /* resource log is best-effort */ }
+
+    res.json({
+      success: true,
+      job_id: jobId,
+      status: 'completed',
+      message: 'Your teaching resource is ready.',
+      artifacts,
+      qa: {
+        country: edu.country,
+        level: edu.level,
+        grade: edu.grade,
+        subject: edu.subject,
+        term: edu.term,
+        verificationStatus: topicCtx.verified ? 'verified' : 'provisional',
+        topicsOnFile: topicCtx.rows.length,
+        warnings,
+        ...(kind === 'exam' ? { totalMarks: examMarks } : {}),
+        ...(kind === 'scheme' ? { weeks: (content.weeks || []).length } : {}),
+      },
+    });
+  } catch (e) {
+    refund();
+    try { db.prepare('UPDATE generation_jobs SET status=?, error_message=? WHERE id=?').run('failed', String(e.message || 'generation failed').slice(0, 300), jobId); } catch (_) {}
+    res.status(502).json({ success: false, job_id: jobId, status: 'failed', error: String(e.message || 'Resource generation failed.') });
+  }
+}
+
+app.post('/api/edu/schemes', auth, (req, res) => runEduResource(req, res, 'scheme', 'scheme'));
+app.post('/api/edu/lesson-plans', auth, (req, res) => runEduResource(req, res, 'lesson-plan', 'lesson-plan'));
+app.post('/api/edu/exams', auth, (req, res) => runEduResource(req, res, 'exam', 'exam'));
+app.post('/api/edu/revision-packs', auth, (req, res) => runEduResource(req, res, 'revision', 'revision'));
+app.post('/api/edu/textbooks', auth, (req, res) => runEduResource(req, res, 'textbook', 'textbook'));
+app.post('/api/edu/worksheets', auth, (req, res) => runEduResource(req, res, 'worksheet', 'worksheet'));
+
 app.post('/api/auth/register', async (req, res) => {
   const name = String(req.body?.name || '').trim().slice(0, 80);
   const email = String(req.body?.email || '').trim().toLowerCase();

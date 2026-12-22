@@ -661,6 +661,36 @@ function isDanglingImageRequest(raw) {
 //   ASK      -> essential information missing (ask once, never for optionals)
 //   EXECUTE  -> perform the task now (image studio / deliverable in chat)
 //   RESEARCH -> needs current/live information before answering
+// ===================== EDUCATION CONTEXT EXTRACTION =====================
+export function extractEduContext(text) {
+  const t = String(text || '');
+  const countries = ['Zimbabwe', 'South Africa', 'Kenya', 'Zambia', 'Botswana', 'Ghana', 'Nigeria', 'Uganda', 'Tanzania', 'Malawi'];
+  const countryHit = countries.find((c) => new RegExp('\\b' + c + '\\b', 'i').test(t)) || null;
+  let grade = null;
+  const gm = t.match(/\b(grade|form|year)\s*(\d{1,2})\b/i) || t.match(/\b(ecd)\s*([ab])\b/i);
+  if (gm) grade = gm[2] && /^[ab]$/i.test(gm[2]) ? `ECD ${gm[2].toUpperCase()}` : `${gm[1][0].toUpperCase() + gm[1].slice(1).toLowerCase()} ${gm[2]}`;
+  const subjects = ['Mathematics', 'English Language', 'English', 'Shona', 'Ndebele', 'Science', 'Social Studies', 'Heritage Studies', 'Agriculture', 'ICT', 'Physics', 'Chemistry', 'Biology', 'Geography', 'History', 'Business Studies'];
+  const subjectHit = subjects.find((s) => new RegExp('\\b' + s.replace(/ /g, '\\s+') + '\\b', 'i').test(t)) || null;
+  let term = '';
+  const tm = t.match(/\bterm\s*([123])\b/i);
+  if (tm) term = tm[1];
+  else if (/first term/i.test(t)) term = '1';
+  else if (/second term/i.test(t)) term = '2';
+  else if (/third term/i.test(t)) term = '3';
+  const weeksM = t.match(/(\d{1,2})\s*weeks?\b/i);
+  const durM = t.match(/(\d{2,3})[\s-]*(?:minutes?|mins?)\b/i);
+  const marksM = t.match(/(\d{2,3})\s*marks\b/i);
+  return {
+    country: countryHit,
+    grade,
+    subject: subjectHit === 'English' ? 'English Language' : subjectHit,
+    term,
+    weeks: weeksM ? Math.max(1, Math.min(30, parseInt(weeksM[1], 10))) : null,
+    durationMinutes: durM ? parseInt(durM[1], 10) : null,
+    totalMarks: marksM ? parseInt(marksM[1], 10) : null,
+  };
+}
+
 export function classifyIntent(text, history, attachment, currentMode) {
   const t = String(text || '').trim();
   const ctx = designContextFromHistory(history);
@@ -722,7 +752,7 @@ export function classifyIntent(text, history, attachment, currentMode) {
   if (/\b(build|create|make|develop)\s+(a|an|the|my)?\s*(full|complete)?\s*(school\s+|management\s+)?(e-?commerce|app|application|website|web app|system|platform|management system)\b/i.test(t)) {
     return { intent: 'project', subtype: 'multi-step development', decision: 'EXECUTE', specialist: 'planner', subject: t, missingOptional };
   }
-  if (/\b(teach|learn|lesson|tutorial|course)\b/i.test(t) && !/\b(debug|fix|error|bug)\b/i.test(t)) {
+  if (/\b(teach|learn|lesson|tutorial|course)\b/i.test(t) && !/\b(debug|fix|error|bug)\b/i.test(t) && !/\blesson\s+plans?\b/i.test(t)) {
     return { intent: 'education', subtype: 'tutoring', decision: 'ANSWER', specialist: 'tutor', subject: t, missingOptional };
   }
   if (/```/.test(t) || /\b(debug|bug|error|stack trace|function|script|compile|javascript|typescript|python|sql query|database schema)\b/i.test(t)) {
@@ -752,6 +782,30 @@ export function classifyIntent(text, history, attachment, currentMode) {
     const fmtMap = { pdf: 'pdf', docx: 'document', word: 'document', xlsx: 'spreadsheet', excel: 'spreadsheet', pptx: 'presentation', powerpoint: 'presentation', zip: 'zip' };
     const subtype = fmtMap[fmtWord.toLowerCase()];
     return { intent: 'creation', subtype, decision: 'EXECUTE', specialist: subtype === 'zip' ? 'developer' : subtype === 'spreadsheet' ? 'analyst' : 'writer', subject: t, missingOptional };
+  }
+  // Teacher resources (LIX Edu): scheme books, lesson plans, exams,
+  // revision packs, textbooks, worksheets — curriculum-aware generation.
+  {
+    const eduVerb = /\b(create|generate|make|prepare|design|build|write)\b/i.test(t);
+    const eduCtx = extractEduContext(t);
+    if (/\b(scheme\s*of\s*work|scheme book|schemes?)\b/i.test(t) && (eduVerb || /\bfor\b/i.test(t))) {
+      return { intent: 'education_resource', subtype: 'scheme', decision: 'EXECUTE', specialist: 'tutor', subject: t, edu: eduCtx, missingOptional };
+    }
+    if (/\blesson plans?\b/i.test(t) && (eduVerb || /\bfor\b/i.test(t))) {
+      return { intent: 'education_resource', subtype: 'lesson-plan', decision: 'EXECUTE', specialist: 'tutor', subject: t, edu: eduCtx, missingOptional };
+    }
+    if (/\b(exam|examination|mock exam|mid[- ]term|end[- ]of[- ]term|topic test|weekly test|practice exam)\b/i.test(t) && eduVerb) {
+      return { intent: 'education_resource', subtype: 'exam', decision: 'EXECUTE', specialist: 'tutor', subject: t, edu: eduCtx, missingOptional };
+    }
+    if (/\brevision\b/i.test(t) && eduVerb) {
+      return { intent: 'education_resource', subtype: 'revision', decision: 'EXECUTE', specialist: 'tutor', subject: t, edu: eduCtx, missingOptional };
+    }
+    if (/\btextbooks?\b/i.test(t) && eduVerb) {
+      return { intent: 'education_resource', subtype: 'textbook', decision: 'EXECUTE', specialist: 'tutor', subject: t, edu: eduCtx, missingOptional };
+    }
+    if (/\bworksheets?\b/i.test(t) && eduVerb) {
+      return { intent: 'education_resource', subtype: 'worksheet', decision: 'EXECUTE', specialist: 'tutor', subject: t, edu: eduCtx, missingOptional };
+    }
   }
   if (/\b(zip|archive)\b[^.\n]{0,40}\b(project|files?|folder|package|everything|all|build|create|make)\b/i.test(t) || /\b(package|bundle)\b[^.\n]{0,30}\b(zip|project|files?)\b/i.test(t)) {
     return { intent: 'creation', subtype: 'zip', decision: 'EXECUTE', specialist: 'developer', subject: t, missingOptional };
@@ -1335,6 +1389,21 @@ export function autoConfigureRequest(text, history, attachment, currentMode) {
       reason: 'research_intent',
       intent: intentInfo,
       context: extractRequestContext(raw, history, intentInfo),
+    };
+  }
+
+  // 4c4. TEACHER RESOURCES (LIX Edu): scheme books, lesson plans, exams,
+  // revision packs, textbooks, worksheets via the education engines.
+  if (intentInfo.intent === 'education_resource') {
+    return {
+      action: 'edu_generate',
+      kind: intentInfo.subtype,
+      edu: intentInfo.edu || extractEduContext(raw),
+      prompt: raw,
+      format,
+      askBeforeGenerating: false,
+      reason: 'edu_generation',
+      intent: intentInfo,
     };
   }
 
@@ -1948,6 +2017,42 @@ export async function extractFileContent(file, signal) {
     return d;
   } finally {
     deadline.dispose();
+  }
+}
+
+const EDU_PATHS = { scheme: 'schemes', 'lesson-plan': 'lesson-plans', exam: 'exams', revision: 'revision-packs', textbook: 'textbooks', worksheet: 'worksheets' };
+export async function generateEdu(kind, payload, signal) {
+  const deadline = makeDeadline(signal, 240000, 'teaching resource generation');
+  try {
+    const r = await request(state.base + `/api/edu/${EDU_PATHS[kind] || kind}`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload || {}),
+      signal: deadline.signal,
+    });
+    if (isUsageLimitRes(r)) { const e = new Error('Daily limit reached for today. Upgrade for more generations.'); e.usageLimit = true; throw e; }
+    if (isAuthRequiredRes(r)) { const e = new Error('Your session expired — sign in again to keep generating.'); e.authExpired = true; throw e; }
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.success || !d.artifacts || !d.artifacts.length) {
+      throw new Error(d.error || `Resource generation returned HTTP ${r.status}.`);
+    }
+    return { artifacts: d.artifacts, message: d.message, qa: d.qa, job_id: d.job_id };
+  } finally {
+    deadline.dispose();
+  }
+}
+export async function getCurricula(params) {
+  try {
+    const qs = new URLSearchParams();
+    if (params && params.country) qs.set('country', params.country);
+    if (params && params.grade) qs.set('grade', params.grade);
+    if (params && params.subject) qs.set('subject', params.subject);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const r = await request(state.base + '/api/edu/curricula' + suffix, { headers: authHeaders() });
+    if (!r.ok) return null;
+    return await r.json().catch(() => null);
+  } catch (e) {
+    return null;
   }
 }
 

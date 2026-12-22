@@ -127,6 +127,36 @@ existing architecture — no rebuild, auth/API/models/DB/history preserved.
   background job queue (endpoints are synchronous), artifact
   revision/versioning UI, file library screen, per-format quotas.
 
+## LIX Edu — African Curriculum Intelligence (Phase 1 pilot, this round)
+- **Curriculum registry (backend SQLite):** `edu_countries` (10 African
+  frameworks seeded, verification_status `unverified`), `edu_topics`
+  (Zimbabwe pilot: Grade 5 Mathematics ×8 + Grade 4 Science water cycle,
+  all `provisional` with source/version/authority fields),
+  `edu_resources` audit rows per generation. `GET /api/edu/curricula`
+  serves countries/levels/grades/subjects/topics.
+- **Honesty rule enforced:** nothing is marked verified until an official
+  syllabus is ingested + human-approved (ingestion pipeline is next);
+  every generation carries `qa.verificationStatus` + provisional warnings.
+- **Teacher resource engines** (`POST /api/edu/...`): scheme of work
+  (exact week count, weekly table, approval fields), lesson plans
+  (staged table), examinations (**marks-sum validated server-side**,
+  regeneration on mismatch, separate marking guide DOCX+PDF, never
+  labelled official), revision packs, textbooks, worksheets — each
+  delivered as validated DOCX + PDF artifact pairs reusing the Phase 1
+  document builders and artifact manager (owner-scoped downloads).
+- **Teacher Studio UI:** drawer + view with curriculum selector chips
+  (country/level/grade/subject/term/weeks), on-file topics preview, and
+  six resource tiles that send fully-specified prompts into chat
+  (`edu_generate` routing with extracted country/grade/subject/term/
+  weeks/duration/marks context).
+- **Live-verified:** curricula registry (10 countries, 8 Grade-5 Maths
+  topics), 12-week scheme DOCX+PDF, Grade 4 Science lesson plan,
+  30-mark exam + marking guide (marks validated). Suite 227/227.
+- **Pending:** official syllabus ingestion + OCR pipeline + human review
+  workflow, scheme-book reference-layout matching, question bank,
+  assessment analytics, class management, coverage checker UI,
+  other-country topic seeding, multilingual resources.
+
 ## UI additions (this round)
 - Chat top bar: transparent with dark→transparent fade gradient; capsule
   transparent. Text input pill fully transparent.

@@ -30,7 +30,7 @@ const {
   evaluateReply, pickReasoningTier, applyFlyerStyleGuide, pickFlyerDimensions,
   extractRequestContext, evaluateSimpleMath, shouldWebSearch, extractSearchQuery,
   userContentWithImages, messageImageUris, latestImageMessage, imageMimeForUri, isSupportedImageUri,
-  capImagePrompt,
+  capImagePrompt, extractEduContext,
 } = M;
 
 const suites = {};
@@ -344,6 +344,26 @@ check('photo-vs-flier', 'flier mentioning a photo is still styled',
   styled('Sunday flier with pastor photo').includes('PHOTO MODE:'));
 check('photo-vs-flier', 'movie poster request is still styled as design',
   styled('Design a movie poster for kids playing soccer').includes('Photoshop-style'));
+
+// ---------- LIX Edu: teacher resource routing + context extraction ----------
+const eduRouteCases = [
+  ['Create a scheme of work for Grade 5 Mathematics Term 1 in Zimbabwe covering 12 weeks', 'scheme'],
+  ['Create a 40-minute lesson plan for Grade 4 Science in Zimbabwe following the curriculum', 'lesson-plan'],
+  ['Create a practice examination for Grade 5 Mathematics in Zimbabwe totalling 50 marks with a marking guide', 'exam'],
+  ['Create a revision pack for Grade 7 English Term 2 in Zimbabwe', 'revision'],
+];
+for (const [text, kind] of eduRouteCases) {
+  const r = autoConfigureRequest(text, [], null, 'chat');
+  check('lix-edu', `"${text.slice(0, 42)}" -> edu_generate/${kind}`, r.action === 'edu_generate' && r.kind === kind);
+}
+const eduCtx1 = extractEduContext('Create a scheme of work for Grade 5 Mathematics Term 1 in Zimbabwe covering 12 weeks');
+check('lix-edu', 'context extraction: country/grade/subject/term/weeks',
+  eduCtx1.country === 'Zimbabwe' && eduCtx1.grade === 'Grade 5' && eduCtx1.subject === 'Mathematics' && eduCtx1.term === '1' && eduCtx1.weeks === 12);
+const eduCtx2 = extractEduContext('Create a 40-minute lesson plan for Form 2 Physics in Kenya');
+check('lix-edu', 'context extraction: form/duration/country',
+  eduCtx2.grade === 'Form 2' && eduCtx2.durationMinutes === 40 && eduCtx2.country === 'Kenya' && eduCtx2.subject === 'Physics');
+check('lix-edu', 'plain chat question is not an edu generation',
+  autoConfigureRequest('what is photosynthesis', [], null, 'chat').action === 'chat');
 
 // ---------- Universal creation routing (file generation intents) ----------
 const fileCases = [

@@ -619,6 +619,16 @@ function AppShell() {
   const [previewExtract, setPreviewExtract] = useState(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewWebFailed, setPreviewWebFailed] = useState(false);
+  const [eduSel, setEduSel] = useState({ country: 'Zimbabwe', level: 'Primary', grade: 'Grade 5', subject: 'Mathematics', term: '1', weeks: '12' });
+  const [eduCurricula, setEduCurricula] = useState(null);
+  useEffect(() => {
+    if (view !== 'edu') return;
+    let alive = true;
+    Ai.getCurricula({ country: eduSel.country, grade: eduSel.grade, subject: eduSel.subject })
+      .then((d) => { if (alive && d) setEduCurricula(d); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [view, eduSel.country, eduSel.grade, eduSel.subject]);
   // Slide from the left edge to open the side panel (drawer).
   const edgeSwipePan = useRef(
     PanResponder.create({
@@ -1228,6 +1238,17 @@ function AppShell() {
           text: `Here's your ${ext} image (rendered with ${img.name})${site.text ? ` using real details fetched from ${site.urls[0]}` : ''}. Tell me any edits you want, or tap repost for a fresh variation.`,
           images: [{ uri: img.uri, name: img.name, model: img.model, seed: img.seed, format: ext.toLowerCase() }],
         });
+        return;
+      }
+
+      if (route.action === 'edu_generate') {
+        setBusyFor(convId, `Preparing your ${route.kind}…`);
+        const eduCtxMsgs = (historyForRoute || []).slice(-8)
+          .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${String(m.text || m.prompt || '').slice(0, m.role === 'user' ? 400 : 2500)}`)
+          .join('\n');
+        const eduRes = await Ai.generateEdu(route.kind, { prompt: route.prompt, context: eduCtxMsgs, edu: route.edu || {} }, signal);
+        const eduWarn = eduRes.qa && eduRes.qa.warnings && eduRes.qa.warnings.length ? ` Note: ${eduRes.qa.warnings.join(' ')}` : '';
+        pushAssistant({ kind: 'file', text: (eduRes.message || 'Your teaching resource is ready.') + eduWarn, artifacts: eduRes.artifacts });
         return;
       }
 
@@ -3424,6 +3445,117 @@ function AppShell() {
   };
 
 
+  const renderEdu = () => {
+    const countries = (eduCurricula && eduCurricula.countries && eduCurricula.countries.map((c) => c.name)) || ['Zimbabwe', 'South Africa', 'Kenya', 'Zambia', 'Botswana', 'Ghana', 'Nigeria', 'Uganda', 'Tanzania', 'Malawi'];
+    const levels = (eduCurricula && eduCurricula.levels) || ['ECD', 'Primary', 'Secondary'];
+    const gradesByLevel = (eduCurricula && eduCurricula.gradesByLevel) || {
+      ECD: ['ECD A', 'ECD B'],
+      Primary: ['Grade 1', 'Grade 2', 'Grade 3', 'Grade 4', 'Grade 5', 'Grade 6', 'Grade 7'],
+      Secondary: ['Form 1', 'Form 2', 'Form 3', 'Form 4', 'Form 5', 'Form 6'],
+    };
+    const grades = gradesByLevel[eduSel.level] || gradesByLevel.Primary;
+    const subjects = (eduCurricula && eduCurricula.subjects) || ['Mathematics', 'English Language', 'Science', 'Social Studies', 'Agriculture', 'ICT'];
+    const chipRow = (label, options, value, setter) => (
+      <View style={{ marginBottom: 14 }}>
+        <Text style={styles.eduLabel}>{label}</Text>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+          {options.map((o) => {
+            const active = String(value) === String(o);
+            return (
+              <Pressable
+                key={String(o)}
+                onPress={() => setter(o)}
+                style={[styles.eduChip, active && styles.eduChipActive]}
+              >
+                <Text style={{ fontSize: 13.5, fontWeight: '700', color: active ? '#ffffff' : uiTheme.text }}>{o}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+    );
+    const tiles = [
+      { icon: 'calendar-outline', color: '#60a5fa', title: 'Scheme Book', sub: 'Termly scheme of work', prompt: `Create a scheme of work for ${eduSel.grade} ${eduSel.subject} Term ${eduSel.term} in ${eduSel.country} covering ${eduSel.weeks} weeks` },
+      { icon: 'document-text-outline', color: '#4ade80', title: 'Lesson Plan', sub: 'Daily lesson plan', prompt: `Create a 40-minute lesson plan for ${eduSel.grade} ${eduSel.subject} in ${eduSel.country} following the curriculum` },
+      { icon: 'clipboard-outline', color: '#f87171', title: 'Examination', sub: 'Paper + marking guide', prompt: `Create a practice examination for ${eduSel.grade} ${eduSel.subject} in ${eduSel.country} totalling 50 marks with a marking guide` },
+      { icon: 'refresh-outline', color: '#fbbf24', title: 'Revision Pack', sub: 'Notes + questions + answers', prompt: `Create a revision pack for ${eduSel.grade} ${eduSel.subject} Term ${eduSel.term} in ${eduSel.country}` },
+      { icon: 'book-outline', color: '#a78bfa', title: 'Textbook', sub: 'Chapters + exercises', prompt: `Create a ${eduSel.grade} ${eduSel.subject} textbook for Term ${eduSel.term} in ${eduSel.country}` },
+      { icon: 'create-outline', color: '#38bdf8', title: 'Worksheet', sub: 'Classwork activities', prompt: `Create a worksheet for ${eduSel.grade} ${eduSel.subject} in ${eduSel.country} on the current topic` },
+    ];
+    const topicsOnFile = (eduCurricula && eduCurricula.topics) || [];
+    return (
+      <View style={[styles.homeRoot, { backgroundColor: uiTheme.bg }]}>
+        <LinearGradient colors={bgGradient} locations={[0, 0.54, 0.72, 0.9, 1]} style={StyleSheet.absoluteFill} pointerEvents="none" />
+        <SafeAreaView style={{ flex: 1 }} edges={['top', 'left', 'right', 'bottom']}>
+          <View style={styles.refTopBar}>
+            <Pressable onPress={() => setView(activeConv ? 'chat' : 'home')} hitSlop={12} style={styles.circleBtn} accessibilityLabel="Back">
+              <Ionicons name="chevron-back" size={24} color={uiTheme.icon} />
+            </Pressable>
+            <Text style={[styles.brandTitle, { flex: 1, textAlign: 'center', fontSize: 19, color: uiTheme.text }]}>LIX Edu</Text>
+            <View style={{ width: 42 }} />
+          </View>
+          <ScrollView contentContainerStyle={{ paddingHorizontal: 18, paddingTop: 8, paddingBottom: 36 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+            <Text style={{ fontSize: 22, fontWeight: '800', color: uiTheme.text, letterSpacing: -0.4 }}>Teacher Studio</Text>
+            <Text style={{ fontSize: 14, lineHeight: 20, color: uiTheme.sub, marginTop: 6, marginBottom: 14 }}>
+              Plan. Teach. Assess. Inspire. — curriculum-aware schemes, lesson plans, examinations and revision materials for African classrooms.
+            </Text>
+            <View style={{ backgroundColor: isLightTheme ? '#fff7e6' : 'rgba(245,158,11,0.12)', borderRadius: 16, padding: 14, marginBottom: 16 }}>
+              <Text style={{ fontSize: 13, lineHeight: 19, color: isLightTheme ? '#92400e' : '#fbbf24' }}>
+                Curriculum alignment is provisional until official syllabuses are verified on file. Always review generated resources before classroom use.
+              </Text>
+            </View>
+
+            <View style={{ backgroundColor: uiTheme.card, borderRadius: 22, padding: 18, marginBottom: 16 }}>
+              <Text style={{ fontSize: 16, fontWeight: '800', color: uiTheme.text, marginBottom: 12 }}>Curriculum selector</Text>
+              {chipRow('Country', countries, eduSel.country, (v) => setEduSel((s) => ({ ...s, country: v })))}
+              {chipRow('Education level', levels, eduSel.level, (v) => setEduSel((s) => ({ ...s, level: v, grade: (gradesByLevel[v] || [])[0] || s.grade })))}
+              {chipRow('Grade / Form', grades, eduSel.grade, (v) => setEduSel((s) => ({ ...s, grade: v })))}
+              {chipRow('Subject', subjects, eduSel.subject, (v) => setEduSel((s) => ({ ...s, subject: v })))}
+              {chipRow('Term', ['1', '2', '3'], eduSel.term, (v) => setEduSel((s) => ({ ...s, term: v })))}
+              {chipRow('Teaching weeks', ['10', '12', '13'], eduSel.weeks, (v) => setEduSel((s) => ({ ...s, weeks: v })))}
+              {!!topicsOnFile.length && (
+                <View style={{ marginTop: 2 }}>
+                  <Text style={styles.eduLabel}>Topics on file</Text>
+                  {topicsOnFile.slice(0, 6).map((tp) => (
+                    <Text key={tp.id} style={{ fontSize: 13, lineHeight: 19, color: uiTheme.sub }}>• {tp.topic}{tp.subtopic ? ` — ${tp.subtopic}` : ''}</Text>
+                  ))}
+                </View>
+              )}
+            </View>
+
+            <Text style={[styles.eduLabel, { marginBottom: 10 }]}>Generate a resource</Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}>
+              {tiles.map((tile) => (
+                <Pressable
+                  key={tile.title}
+                  onPress={() => send(tile.prompt, { modeOverride: 'chat' })}
+                  style={[styles.eduTile, { backgroundColor: uiTheme.card }]}
+                >
+                  <View style={{ width: 44, height: 44, borderRadius: 12, backgroundColor: isLightTheme ? '#e8f0ff' : '#1d2b53', alignItems: 'center', justifyContent: 'center' }}>
+                    <Ionicons name={tile.icon} size={22} color={tile.color} />
+                  </View>
+                  <Text style={{ fontSize: 15, fontWeight: '800', color: uiTheme.text, marginTop: 10 }}>{tile.title}</Text>
+                  <Text style={{ fontSize: 12.5, color: uiTheme.sub, marginTop: 3 }}>{tile.sub}</Text>
+                </Pressable>
+              ))}
+            </View>
+
+            <Pressable
+              onPress={() => setView('library')}
+              style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: isLightTheme ? '#111827' : '#f4f4f5', borderRadius: 999, paddingVertical: 14, marginTop: 20 }}
+            >
+              <Ionicons name="folder-open-outline" size={18} color={isLightTheme ? '#ffffff' : '#0b0b0c'} />
+              <Text style={{ fontSize: 14.5, fontWeight: '800', color: isLightTheme ? '#ffffff' : '#0b0b0c' }}>Open my file library</Text>
+            </Pressable>
+            <Text style={{ fontSize: 12.5, lineHeight: 18, color: uiTheme.sub, marginTop: 12, textAlign: 'center' }}>
+              Generated schemes, lesson plans, examinations and books appear in chat as downloadable files (DOCX + PDF).
+            </Text>
+          </ScrollView>
+        </SafeAreaView>
+      </View>
+    );
+  };
+
   const renderPlans = () => {
     const fallbackPlans = [
       {
@@ -5287,6 +5419,7 @@ function AppShell() {
       { icon: 'grid-outline', label: 'Library', onPress: () => { setDrawerOpen(false); setView('library'); } },
       { icon: 'extension-puzzle-outline', label: 'Customize', onPress: () => { setDrawerOpen(false); setCustomizeTab('discover'); setView('customize'); } },
       { icon: 'construct-outline', label: 'Business', onPress: () => { setDrawerOpen(false); setView('business'); } },
+      { icon: 'school-outline', label: 'Teacher Studio', onPress: () => { setDrawerOpen(false); setView('edu'); } },
       { icon: 'ellipsis-horizontal', label: 'More', onPress: () => { setDrawerOpen(false); setSettingsSub('main'); setView('settings'); } },
     ];
     return (
@@ -5675,6 +5808,7 @@ function AppShell() {
               {view === 'scheduled' && <SlideIn>{renderScheduled()}</SlideIn>}
               {view === 'business' && <SlideIn>{renderBusiness()}</SlideIn>}
               {view === 'plans' && <SlideIn>{renderPlans()}</SlideIn>}
+              {view === 'edu' && <SlideIn>{renderEdu()}</SlideIn>}
             </>
           )}
           {renderDrawer()}
@@ -6677,6 +6811,25 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: '#3b82f6',
+  },
+  eduLabel: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    letterSpacing: 1.1,
+    color: '#71717a',
+    marginBottom: 8,
+  },
+  eduChip: {
+    backgroundColor: 'rgba(255,255,255,0.07)',
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+  },
+  eduChipActive: { backgroundColor: '#2563eb' },
+  eduTile: {
+    width: '47.5%',
+    borderRadius: 20,
+    padding: 16,
   },
   signOutBtn: {
     marginTop: 16,
