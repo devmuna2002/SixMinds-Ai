@@ -440,11 +440,13 @@ function GenerationOverlay({ colors, format = 'JPG', subject = '', onStop }) {
     fontWeight: '800',
     letterSpacing: -0.8,
     color: '#ffffff',
+    textShadowColor: 'rgba(0,0,0,0.55)',
+    textShadowOffset: { width: 0, height: 2 },
+    textShadowRadius: 14,
   };
   return (
-    <Modal visible transparent={false} animationType="fade" onRequestClose={onStop}>
-      <View style={{ flex: 1 }}>
-        <LinearGradient colors={colors} locations={[0, 0.54, 0.72, 0.9, 1]} style={StyleSheet.absoluteFill} />
+    <Modal visible transparent animationType="fade" onRequestClose={onStop}>
+      <View pointerEvents="box-none" style={{ flex: 1 }}>
         <Pressable
           onPress={onStop}
           hitSlop={10}
@@ -476,17 +478,17 @@ function GenerationOverlay({ colors, format = 'JPG', subject = '', onStop }) {
           </Animated.View>
           <Animated.View style={lineAnim(f3)}>
             <Text style={headline}>just for you</Text>
-            <Text style={{ fontSize: 14.5, lineHeight: 21, color: 'rgba(255,255,255,0.78)', marginTop: 16, maxWidth: 320 }}>
+            <Text style={{ fontSize: 14.5, lineHeight: 21, color: 'rgba(255,255,255,0.92)', marginTop: 16, maxWidth: 320, textShadowColor: 'rgba(0,0,0,0.6)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 8 }}>
               Sit back, relax, and let SixMinds do the thinking.
             </Text>
             <Text
-              style={{ fontSize: 13.5, fontWeight: '600', color: 'rgba(255,255,255,0.92)', marginTop: 18 }}
+              style={{ fontSize: 13.5, fontWeight: '600', color: '#ffffff', marginTop: 18, textShadowColor: 'rgba(0,0,0,0.6)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 8 }}
               accessibilityLiveRegion="polite"
             >
               {`${stageText} ${fmtLabel} flier… ${pct}%`}
             </Text>
             {!!subject && (
-              <Text numberOfLines={2} style={{ fontSize: 12.5, lineHeight: 17, color: 'rgba(255,255,255,0.55)', marginTop: 5, maxWidth: 340 }}>
+              <Text numberOfLines={2} style={{ fontSize: 12.5, lineHeight: 17, color: 'rgba(255,255,255,0.75)', marginTop: 5, maxWidth: 340, textShadowColor: 'rgba(0,0,0,0.6)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 8 }}>
                 {`“${subject}”`}
               </Text>
             )}
