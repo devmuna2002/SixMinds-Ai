@@ -412,7 +412,7 @@ export function RichMessage({ text, onEditCode, onSuggestion, light = false }) {
               <Text style={rich.fileTitle} numberOfLines={1}>{fileLink[1]}</Text>
               <Text style={rich.fileMeta}>FILE · TAP TO OPEN OR DOWNLOAD</Text>
             </View>
-            <Ionicons name="download-outline" size={18} color="#d4d4d8" />
+            <Ionicons name="download" size={18} color="#d4d4d8" />
           </Pressable>
         );
       }

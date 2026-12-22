@@ -2430,7 +2430,7 @@ function AppShell() {
                     {isSaving ? (
                       <ActivityIndicator size="small" color="#ffffff" />
                     ) : (
-                      <Ionicons name={isSaved ? 'checkmark' : 'download-outline'} size={15} color={isSaved ? '#34d399' : '#ffffff'} />
+                      <Ionicons name={isSaved ? 'checkmark' : 'download'} size={15} color={isSaved ? '#34d399' : '#ffffff'} />
                     )}
                   </Pressable>
                 </Pressable>
@@ -2449,7 +2449,7 @@ function AppShell() {
               {savingImageUri === m.images[0].uri ? (
                 <ActivityIndicator size="small" color="#ffffff" />
               ) : (
-                <Ionicons name={savedImageUris[m.images[0].uri] ? 'checkmark' : 'download-outline'} size={18} color={savedImageUris[m.images[0].uri] ? '#34d399' : '#ffffff'} />
+                <Ionicons name={savedImageUris[m.images[0].uri] ? 'checkmark' : 'download'} size={18} color={savedImageUris[m.images[0].uri] ? '#34d399' : '#ffffff'} />
               )}
               <Text style={styles.imgDownloadTxt}>{savedImageUris[m.images[0].uri] ? 'Saved' : 'Save'}</Text>
             </Pressable>
@@ -2680,7 +2680,7 @@ function AppShell() {
                     {downloadingArtId === art.id ? (
                       <ActivityIndicator size="small" color="#0b0b0c" />
                     ) : (
-                      <Ionicons name="download-outline" size={18} color="#0b0b0c" />
+                      <Ionicons name="download" size={18} color="#0b0b0c" />
                     )}
                     <Text style={{ fontSize: 14.5, fontWeight: '800', color: '#0b0b0c' }}>
                       {downloadingArtId === art.id ? 'Downloading…' : 'Download'}
@@ -5583,9 +5583,10 @@ function AppShell() {
                     onLongPress={() => openConversationActions(c)}
                     style={[styles.refConvRow, isActive && styles.refConvRowActive]}
                   >
-                    <Text style={[styles.refConvTitle, isActive && { color: '#ffffff' }]} numberOfLines={1}>
+                    <Text style={[styles.refConvTitle, { flex: 1 }, isActive && { color: '#ffffff' }]} numberOfLines={1}>
                       {c.title || 'New chat'}
                     </Text>
+                    {!!c.pinned && <Ionicons name="pin" size={15} color="#60a5fa" />}
                     {isBusy ? (
                       <ActivityIndicator size="small" color="#ffffff" />
                     ) : null}
@@ -6068,7 +6069,7 @@ function AppShell() {
                     {downloadingArtId === previewArt.id ? (
                       <ActivityIndicator size="small" color="#0b0b0c" />
                     ) : (
-                      <Ionicons name="download-outline" size={16} color="#0b0b0c" />
+                      <Ionicons name="download" size={16} color="#0b0b0c" />
                     )}
                     <Text style={{ fontSize: 13, fontWeight: '800', color: '#0b0b0c' }}>Download</Text>
                   </Pressable>
