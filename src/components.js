@@ -856,6 +856,63 @@ const PROGRESS_STEPS = {
   edit: ['Reading the image', 'Planning the changes', 'Applying the edits', 'Checking the result'],
 };
 
+// Full-screen generation loader motif: dotted orbit rings (outer ring
+// rotating one way, inner ring counter-rotating) like the reference.
+export function DotOrbitLoader({ size = 170 }) {
+  const spin = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.timing(spin, { toValue: 1, duration: 2600, easing: Easing.linear, useNativeDriver: true })
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [spin]);
+  const rotate = spin.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] });
+  const rotateRev = spin.interpolate({ inputRange: [0, 1], outputRange: ['360deg', '0deg'] });
+  const blues = ['#2563eb', '#3b82f6', '#60a5fa', '#93c5fd', '#3b82f6'];
+  const ring = (count, radius, dot) =>
+    Array.from({ length: count }, (_, i) => {
+      const a = (i / count) * Math.PI * 2;
+      const fade = 0.35 + 0.65 * (((i * 7) % count) / count);
+      return (
+        <View
+          key={i}
+          style={{
+            position: 'absolute',
+            width: dot,
+            height: dot,
+            borderRadius: 99,
+            backgroundColor: blues[i % blues.length],
+            opacity: fade,
+            left: size / 2 + radius * Math.cos(a) - dot / 2,
+            top: size / 2 + radius * Math.sin(a) - dot / 2,
+          }}
+        />
+      );
+    });
+  return (
+    <View style={{ width: size, height: size }}>
+      <Animated.View style={{ position: 'absolute', width: size, height: size, transform: [{ rotateZ: rotate }] }}>
+        {ring(14, size * 0.38, 10)}
+      </Animated.View>
+      <Animated.View style={{ position: 'absolute', width: size, height: size, transform: [{ rotateZ: rotateRev }] }}>
+        {ring(10, size * 0.22, 6)}
+      </Animated.View>
+      <View
+        style={{
+          position: 'absolute',
+          width: 5,
+          height: 5,
+          borderRadius: 99,
+          backgroundColor: '#60a5fa',
+          left: size / 2 - 2.5,
+          top: size / 2 - 2.5,
+        }}
+      />
+    </View>
+  );
+}
+
 // Dotted infinity (lemniscate) loader shown while an image is generating,
 // with a bright pulse travelling around the loop and the "loading" label.
 export function InfinityLoader({ width = 190, light = false, showLabel = false }) {

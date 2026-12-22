@@ -32,7 +32,7 @@ import * as Speech from 'expo-speech';
 import * as FileSystem from 'expo-file-system';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Ai from './src/ai';
-import { AvatarDot, ChatIcon, COLORS, InfinityLoader, LixSpark, MessageActions, Orb, StreamRichMessage, ThinkingTimeline, UserMessageBubble, WorkingLoader } from './src/components';
+import { AvatarDot, ChatIcon, COLORS, DotOrbitLoader, InfinityLoader, LixSpark, MessageActions, Orb, StreamRichMessage, ThinkingTimeline, UserMessageBubble, WorkingLoader } from './src/components';
 
 const CONV_KEY = 'lix_conversations_v1';
 const NOTEBOOKS_KEY = 'lix_notebooks_v1';
@@ -277,6 +277,98 @@ function SkeletonImage({ imageHeight = 280, format = 'PNG', light = false, aspec
 }
 
 // Smooth Claude-style spring pop-in wrapper for borderless status & limit cards.
+// Full-screen generation takeover (reference design): dark-to-blue
+// gradient, dotted-orbit loader, big headline, live percentage + subject.
+function GenerationOverlay({ colors, format = 'JPG', subject = '', onStop }) {
+  const [pct, setPct] = useState(4);
+  const f1 = useRef(new Animated.Value(0)).current;
+  const f2 = useRef(new Animated.Value(0)).current;
+  const f3 = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    const pctTimer = setInterval(() => {
+      setPct((cur) => {
+        if (cur >= 96) return 96;
+        const step = cur < 35 ? 6 : cur < 72 ? 3 : 1;
+        return Math.min(96, cur + step);
+      });
+    }, 220);
+    const anim = Animated.parallel([
+      Animated.timing(f1, { toValue: 1, duration: 420, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+      Animated.timing(f2, { toValue: 1, duration: 420, delay: 130, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+      Animated.timing(f3, { toValue: 1, duration: 460, delay: 260, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+    ]);
+    anim.start();
+    return () => { clearInterval(pctTimer); anim.stop(); };
+  }, [f1, f2, f3]);
+  const lineAnim = (v) => ({
+    opacity: v,
+    transform: [{ translateY: v.interpolate({ inputRange: [0, 1], outputRange: [26, 0] }) }],
+  });
+  const stageText = pct < 35 ? 'Preparing' : pct < 75 ? 'Generating' : 'Finishing';
+  const fmtLabel = String(format || 'JPG').toUpperCase();
+  const headline = {
+    fontSize: 46,
+    lineHeight: 50,
+    fontWeight: '800',
+    letterSpacing: -0.8,
+    color: '#ffffff',
+  };
+  return (
+    <Modal visible transparent={false} animationType="fade" onRequestClose={onStop}>
+      <View style={{ flex: 1 }}>
+        <LinearGradient colors={colors} locations={[0, 0.54, 0.72, 0.9, 1]} style={StyleSheet.absoluteFill} />
+        <Pressable
+          onPress={onStop}
+          hitSlop={10}
+          accessibilityLabel="Stop generating"
+          style={{
+            position: 'absolute',
+            top: 54,
+            right: 20,
+            width: 44,
+            height: 44,
+            borderRadius: 22,
+            backgroundColor: 'rgba(255,255,255,0.12)',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 5,
+          }}
+        >
+          <Ionicons name="close" size={21} color="#ffffff" />
+        </Pressable>
+        <View style={{ flex: 1, justifyContent: 'center', paddingHorizontal: 30 }}>
+          <View style={{ alignSelf: 'center', marginBottom: 38 }}>
+            <DotOrbitLoader size={172} />
+          </View>
+          <Animated.View style={lineAnim(f1)}>
+            <Text style={headline}>here's</Text>
+          </Animated.View>
+          <Animated.View style={lineAnim(f2)}>
+            <Text style={[headline, { color: '#6ea8ff' }]}>something</Text>
+          </Animated.View>
+          <Animated.View style={lineAnim(f3)}>
+            <Text style={headline}>just for you</Text>
+            <Text style={{ fontSize: 14.5, lineHeight: 21, color: 'rgba(255,255,255,0.78)', marginTop: 16, maxWidth: 320 }}>
+              Sit back, relax, and let SixMinds do the thinking.
+            </Text>
+            <Text
+              style={{ fontSize: 13.5, fontWeight: '600', color: 'rgba(255,255,255,0.92)', marginTop: 18 }}
+              accessibilityLiveRegion="polite"
+            >
+              {`${stageText} ${fmtLabel} flier… ${pct}%`}
+            </Text>
+            {!!subject && (
+              <Text numberOfLines={2} style={{ fontSize: 12.5, lineHeight: 17, color: 'rgba(255,255,255,0.55)', marginTop: 5, maxWidth: 340 }}>
+                {`“${subject}”`}
+              </Text>
+            )}
+          </Animated.View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
 function PopCard({ children, style }) {
   const anim = useRef(new Animated.Value(0)).current;
   useEffect(() => {
@@ -2170,6 +2262,14 @@ function AppShell() {
   const renderChat = () => (
     <SafeAreaView style={[styles.screen, { backgroundColor: uiTheme.bg }]} edges={['top', 'left', 'right', 'bottom']}>
       <LinearGradient colors={bgGradient} locations={[0, 0.54, 0.72, 0.9, 1]} style={StyleSheet.absoluteFill} pointerEvents="none" />
+      {busy && (mode === 'image' || /generate_image|editing image|generating.*image|creating.*(png|jpg|image)|artwork|illustration|photo/i.test(busyLabel)) ? (
+        <GenerationOverlay
+          colors={bgGradient}
+          format={/png/i.test(busyLabel) ? 'PNG' : 'JPG'}
+          subject={pendingImgSubject}
+          onStop={() => stopBusy(activeId)}
+        />
+      ) : null}
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1 }}>
         {chatTopBar}
         <ScrollView
@@ -2183,7 +2283,7 @@ function AppShell() {
 
             {busy && (mode === 'image' || /generate_image|editing image|generating.*image|creating.*(png|jpg|image)|artwork|illustration|photo/i.test(busyLabel)) ? (
               <View style={styles.assistantBlock}>
-                <SkeletonImage imageHeight={bigImgH} format={/png/i.test(busyLabel) ? 'PNG' : 'JPG'} light={isLightTheme} aspect={pendingImgAspect} subject={pendingImgSubject} />
+                {/* Full-screen GenerationOverlay handles the image wait UI */}
               </View>
             ) : busy && !messages.some((mm) => mm && mm.streaming && String(mm.text || '').trim()) ? (
               mode === 'think' ? (
