@@ -2089,28 +2089,49 @@ export async function transcribeAudio(uri, name, signal) {
       deadline.dispose();
     }
   }
-  const task = FileSystem.createUploadTask(url, uri, {
-    httpMethod: 'POST',
-    uploadType: FileSystem.FileSystemUploadType.MULTIPART,
-    fieldName: 'file',
-    mimeType: mime,
-    parameters: { filename: cleanName },
-    headers: authHeaders(),
-  });
-  const deadline = makeDeadline(signal, 120000, 'voice transcription');
-  const onAbort = () => { try { task.cancelAsync(); } catch (e) {} };
-  if (deadline.signal && deadline.signal.addEventListener) deadline.signal.addEventListener('abort', onAbort, { once: true });
+  // Primary path: base64 JSON via request() (inherits server-discovery
+  // healing + auth headers). Multipart upload task is the fallback.
   try {
-    const res = await task.uploadAsync();
-    if (!res || res.status >= 400) {
-      let msg = `Transcription failed (HTTP ${res ? res.status : 'network'}).`;
-      try { const d = JSON.parse(res.body || '{}'); if (d.error) msg = d.error; } catch (e) {}
-      throw new Error(msg);
+    const b64 = await FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 });
+    const dataUri = `data:${mime};base64,${b64}`;
+    const jsonDeadline = makeDeadline(signal, 120000, 'voice transcription');
+    try {
+      const r = await request(state.base + '/api/transcribe', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ filename: cleanName, dataUri }),
+        signal: jsonDeadline.signal,
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || `Transcription failed (HTTP ${r.status}).`);
+      return String(d.text || '').trim();
+    } finally {
+      jsonDeadline.dispose();
     }
-    const d = JSON.parse(res.body || '{}');
-    return String(d.text || '').trim();
-  } finally {
-    deadline.dispose();
+  } catch (primaryErr) {
+    const task = FileSystem.createUploadTask(url, uri, {
+      httpMethod: 'POST',
+      uploadType: FileSystem.FileSystemUploadType.MULTIPART,
+      fieldName: 'file',
+      mimeType: mime,
+      parameters: { filename: cleanName },
+      headers: authHeaders(),
+    });
+    const deadline = makeDeadline(signal, 120000, 'voice transcription');
+    const onAbort = () => { try { task.cancelAsync(); } catch (e) {} };
+    if (deadline.signal && deadline.signal.addEventListener) deadline.signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const res = await task.uploadAsync();
+      if (!res || res.status >= 400) {
+        let msg = `Transcription failed (HTTP ${res ? res.status : 'network'}).`;
+        try { const d = JSON.parse(res.body || '{}'); if (d.error) msg = d.error; } catch (e) {}
+        throw new Error(msg);
+      }
+      const d = JSON.parse(res.body || '{}');
+      return String(d.text || '').trim();
+    } finally {
+      deadline.dispose();
+    }
   }
 }
 

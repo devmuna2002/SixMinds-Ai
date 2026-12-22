@@ -1820,13 +1820,32 @@ app.post('/api/files/extract', auth, async (req, res) => {
 });
 
 const uploadAudio = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
-app.post('/api/transcribe', auth, uploadAudio.single('file'), async (req, res) => {
-  if (!req.file) return res.status(400).json({ error: 'No audio file received.' });
+app.post('/api/transcribe', auth, (req, res, next) => {
+  // JSON base64 fallback (used when native multipart upload misbehaves)
+  if (req.is('application/json')) return next();
+  uploadAudio.single('file')(req, res, next);
+}, async (req, res) => {
+  let audioBuf = null;
+  let audioName = 'voice-note.m4a';
+  let audioMime = 'audio/m4a';
+  if (req.file) {
+    audioBuf = req.file.buffer;
+    audioName = req.file.originalname || audioName;
+    audioMime = req.file.mimetype || audioMime;
+  } else if (req.body && typeof req.body.dataUri === 'string') {
+    const mm = req.body.dataUri.match(/^data:([^;]+);base64,([\s\S]*)$/);
+    if (!mm) return res.status(400).json({ error: 'Expected base64 audio data.' });
+    audioBuf = Buffer.from(mm[2], 'base64');
+    audioMime = mm[1] || audioMime;
+    audioName = String(req.body.filename || audioName);
+  }
+  if (!audioBuf || !audioBuf.length) return res.status(400).json({ error: 'No audio file received.' });
+  if (audioBuf.length > 25 * 1024 * 1024) return res.status(413).json({ error: 'Recording too large (max 25 MB).' });
   if (!checkSpendingGuards(req.user, res)) return;
   if (!OPENAI_KEY) return res.status(503).json({ error: 'Voice transcription is not configured on the server (needs OPENAI_API_KEY).' });
   try {
     const form = new FormData();
-    form.append('file', new Blob([req.file.buffer], { type: req.file.mimetype || 'audio/m4a' }), req.file.originalname || 'voice-note.m4a');
+    form.append('file', new Blob([audioBuf], { type: audioMime }), audioName);
     form.append('model', 'whisper-1');
     const r = await fetch(OPENAI_BASE.replace(/\/$/, '') + '/v1/audio/transcriptions', {
       method: 'POST',

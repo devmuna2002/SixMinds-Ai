@@ -578,6 +578,7 @@ function AppShell() {
     return () => clearInterval(t);
   }, [recording]);
   const startRecording = async () => {
+    if (recording) return;
     try {
       const perm = await requestRecordingPermissionsAsync();
       if (!perm.granted) {
@@ -595,10 +596,27 @@ function AppShell() {
   };
   const stopRecording = async (shouldSend) => {
     let uri = null;
-    try { await recorder.stop(); uri = recorder.uri; } catch (e) {}
+    try {
+      await recorder.stop();
+      uri = recorder.uri;
+      // iOS flushes the recorded file asynchronously — wait until it exists
+      // with non-zero size before trying to copy/upload it.
+      for (let attemptN = 0; attemptN < 12 && uri; attemptN++) {
+        try {
+          const info = await FileSystem.getInfoAsync(uri);
+          if (info && info.exists && !info.isDirectory && (info.size == null || info.size > 0)) break;
+        } catch (e) {}
+        await new Promise((r) => setTimeout(r, 200));
+        if (!uri) uri = recorder.uri;
+      }
+    } catch (e) {}
     setRecording(false);
     try { await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true }); } catch (e) {}
-    if (!shouldSend || !uri) return;
+    if (!shouldSend) return;
+    if (!uri) {
+      Alert.alert('Recording failed', 'The recording could not be saved on this device. Please try again.');
+      return;
+    }
     const secs = recSeconds;
     try {
       const persisted = await Ai.persistImageUri(uri);
