@@ -1082,7 +1082,7 @@ function AppShell() {
       if (route.action === 'file_generate') {
         setBusyFor(convId, `Creating your ${route.kind} file…`);
         const ctxMsgs = (historyForRoute || []).slice(-8)
-          .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${String(m.text || m.prompt || '').slice(0, 400)}`)
+          .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${String(m.text || m.prompt || '').slice(0, m.role === 'user' ? 400 : 2500)}`)
           .join('\n');
         const art = await Ai.generateFile(route.kind, { prompt: route.prompt, context: ctxMsgs }, signal);
         pushAssistant({ kind: 'file', text: art.message || 'Your file is ready.', artifacts: [art] });

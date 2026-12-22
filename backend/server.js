@@ -15,7 +15,7 @@ import ExcelJS from 'exceljs';
 import PptxGenJS from 'pptxgenjs';
 import JSZip from 'jszip';
 import mammoth from 'mammoth';
-import pdfParse from 'pdf-parse/lib/pdf-parse.js';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, '.env') });
@@ -997,8 +997,8 @@ function genExtMime(kind) {
 }
 
 const GEN_SYSTEMS = {
-  document: 'You generate structured document content. Reply with ONLY JSON: {"title":string,"sections":[{"heading":string,"paragraphs":[string],"bullets":[string],"table":{"headers":[string],"rows":[[string]]}}]}. Omit fields you do not need. Complete professional content, no placeholders like [Your Name]. Use facts from the supplied context; never invent contact details that were not provided — omit them.',
-  pdf: 'You generate structured document content. Reply with ONLY JSON: {"title":string,"sections":[{"heading":string,"paragraphs":[string],"bullets":[string],"table":{"headers":[string],"rows":[[string]]}}]}. Omit fields you do not need. Complete professional content, no placeholders. Use facts from the supplied context; never invent contact details that were not provided.',
+  document: 'You generate structured document content. Reply with ONLY JSON: {"title":string,"sections":[{"heading":string,"paragraphs":[string],"bullets":[string],"table":{"headers":[string],"rows":[[string]]}}]}. Omit fields you do not need. Complete professional content, no placeholders like [Your Name]. Use facts from the supplied context; never invent contact details that were not provided — omit them. Sections must be complete (never empty): at least two sections with full paragraphs.',
+  pdf: 'You generate structured document content. Reply with ONLY JSON: {"title":string,"sections":[{"heading":string,"paragraphs":[string],"bullets":[string],"table":{"headers":[string],"rows":[[string]]}}]}. Omit fields you do not need. Complete professional content, no placeholders. Use facts from the supplied context; never invent contact details that were not provided. Sections must be complete (never empty): at least two sections with full paragraphs.',
   spreadsheet: 'You generate structured spreadsheet content. Reply with ONLY JSON: {"title":string,"sheetName":string,"headers":[string],"rows":[[string|number]],"notes":[string]}. Rows are arrays aligned with headers; numeric values are numbers, not strings. Include a totals row where appropriate.',
   presentation: 'You generate presentation content. Reply with ONLY JSON: {"title":string,"subtitle":string,"slides":[{"title":string,"bullets":[string]}]}. Create 5-9 slides with short, readable bullet points.',
   zip: 'You generate a complete small project as files. Reply with ONLY JSON: {"title":string,"files":[{"path":string,"content":string}]}. Include a README.md describing the project, complete usable source files (no empty files, no placeholders), and relative paths only (e.g. "index.html", "src/app.js"). Keep every file concise so the whole JSON fits in one reply.',
@@ -1162,7 +1162,11 @@ const GEN_BUILDERS = {
 
 async function validateGenBuffer(kind, buf) {
   if (!buf || buf.length < 256) return { ok: false, reason: 'output too small' };
-  if (kind === 'pdf') return { ok: buf.subarray(0, 4).toString() === '%PDF', reason: 'not a valid PDF' };
+  if (kind === 'pdf') {
+    const headOk = buf.subarray(0, 4).toString() === '%PDF';
+    const tail = buf.subarray(Math.max(0, buf.length - 64)).toString('latin1');
+    return { ok: headOk && tail.includes('%%EOF'), reason: 'pdf truncated or invalid' };
+  }
   if (kind === 'html') return { ok: /<html[\s>]/i.test(buf.toString('utf8').slice(0, 2000)), reason: 'missing html document' };
   if (kind === 'diagram' || kind === 'chart') return { ok: buf.toString('utf8').includes('<svg'), reason: 'missing svg root' };
   try {
@@ -1175,6 +1179,22 @@ async function validateGenBuffer(kind, buf) {
   } catch (e) {
     return { ok: false, reason: 'invalid package container' };
   }
+}
+
+// Content-substance check: never ship a near-empty file (e.g. a title-only
+// PDF produced from a vague follow-up like "I want a pdf").
+function generationSubstance(kind, content) {
+  if (!content || typeof content !== 'object') return { ok: false, reason: 'no structured content' };
+  if (kind === 'document' || kind === 'pdf') {
+    const secs = Array.isArray(content.sections) ? content.sections : [];
+    const chars = secs.reduce((acc, s) => acc + String(s.heading || '').length
+      + (s.paragraphs || []).reduce((x, p) => x + String(p).length, 0)
+      + (s.bullets || []).reduce((x, b) => x + String(b).length, 0), 0);
+    return chars >= 200 ? { ok: true } : { ok: false, reason: 'sections missing or too little text' };
+  }
+  if (kind === 'spreadsheet') return Array.isArray(content.rows) && content.rows.length ? { ok: true } : { ok: false, reason: 'no data rows' };
+  if (kind === 'presentation') return Array.isArray(content.slides) && content.slides.length >= 2 ? { ok: true } : { ok: false, reason: 'too few slides' };
+  return { ok: true };
 }
 
 function artifactView(row) {
@@ -1222,9 +1242,21 @@ app.post('/api/generate/:kind', auth, async (req, res) => {
       // One retry with a strict-JSON reminder (truncated/fenced replies are common)
       content = await callChatJson(GEN_SYSTEMS[kind], genUserMsg + '\n\nIMPORTANT: Reply with ONLY one valid JSON object. No markdown fences, no commentary before or after.', tokCap);
     }
-    const buf = await GEN_BUILDERS[kind](content);
-    const v = await validateGenBuffer(kind, buf);
-    if (!v.ok) throw new Error(`Generated file failed validation (${v.reason}).`);
+    let buf = null;
+    for (let attemptN = 0; attemptN < 2 && !buf; attemptN++) {
+      if (attemptN > 0) {
+        content = await callChatJson(GEN_SYSTEMS[kind], genUserMsg + '\n\nIMPORTANT: The previous attempt was empty or invalid. Produce COMPLETE content now: fill every section with real paragraphs, bullets and tables — never return empty sections.', tokCap);
+      }
+      const substance = generationSubstance(kind, content);
+      if (!substance.ok) {
+        if (attemptN === 1) throw new Error(`Generated content was too thin (${substance.reason}). Please try again with more detail in your request.`);
+        continue;
+      }
+      const built = await GEN_BUILDERS[kind](content);
+      const v = await validateGenBuffer(kind, built);
+      if (v.ok) buf = built;
+      else if (attemptN === 1) throw new Error(`Generated file failed validation (${v.reason}).`);
+    }
     const [ext, mime] = genExtMime(kind);
     const filename = `${genSlug(content.title || prompt)}.${ext}`;
     const userDir = path.join(GEN_STORAGE_DIR, String(req.user.id));
@@ -1473,8 +1505,15 @@ async function extractUploadedFile(filename, buf) {
     return { type: 'docx', text: String(r.value || '').slice(0, 16000) };
   }
   if (ext === 'pdf') {
-    const r = await pdfParse(buf);
-    return { type: 'pdf', text: String(r.text || '').slice(0, 16000), pages: r.numpages };
+    const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buf) }).promise;
+    let text = '';
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const page = await pdf.getPage(p);
+      const tc = await page.getTextContent();
+      text += tc.items.map((i) => i.str || '').join(' ') + '\n';
+      if (text.length > 16000) break;
+    }
+    return { type: 'pdf', text: text.slice(0, 16000), pages: pdf.numPages };
   }
   if (ext === 'xlsx' || ext === 'xls') {
     const wb = new ExcelJS.Workbook();

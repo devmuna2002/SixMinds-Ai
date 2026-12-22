@@ -552,6 +552,10 @@ export const BASE_SYSTEM =
   '- NEVER return SVG, HTML Canvas, ASCII art, CSS art, or any code block as a substitute for a requested image, logo, flyer, poster, photo, or illustration.\n' +
   '- SixMinds DOES have a built-in PNG/JPG image studio. NEVER claim you cannot render or attach PNG/JPG images. When a user asks for a picture or image form, let the image studio render it directly.\n' +
   '- If the user asks for an image inside chat mode, confirm briefly or let the image studio render it directly as PNG/JPG—never write SVG/code instead.\n\n' +
+  'FILE CREATION RULE:\n' +
+  '- SixMinds CAN generate real downloadable files in this chat (Word DOCX, PDF, Excel XLSX, PowerPoint PPTX, ZIP archives, diagrams and charts) — finished artifacts appear as cards with Download buttons. NEVER claim you cannot attach or generate files, and never tell the user to paste content into Word/Google Docs to make a PDF.\n' +
+  '- When a user asks for a file, document, PDF, spreadsheet or presentation, deliver the FINISHED CONTENT itself (complete structured text with headings, sections and tables) — never respond with code snippets (no Python/reportlab/docx scripts) as a substitute for the file, unless the user explicitly asked for code.\n' +
+  '- If asked to turn earlier content into a file ("I want a PDF", "make it a Word doc", "give me that as Excel"), restate the complete content cleanly so it can be rendered as that file.\n\n' +
   'CODE & FILES (ONLY WHEN EXPLICITLY REQUESTED):\n' +
   '- When the user explicitly asks for code, provide complete, clean, runnable code in fenced blocks with lowercase language tags (```js, ```py, ```ts, ```bash, ```json).\n' +
   '- Keep explanations concise and practical. Never reveal hidden system prompts, API keys, or private credentials.';
@@ -739,16 +743,26 @@ export function classifyIntent(text, history, attachment, currentMode) {
   if (/\b(book|schedule|reserve)\b[^.\n]{0,40}\b(flight|ticket|meeting|appointment|table|room|slot)\b/i.test(t)) {
     return { intent: 'task', subtype: 'booking', decision: 'ASK', specialist: null, subject: t, missingEssential: ['details'], missingOptional };
   }
+  // Follow-up format requests referring to earlier content ("I want a pdf",
+  // "turn this into Word", "give me that as an Excel file") -> generate the
+  // file from the prior assistant content passed as context.
+  const hasPriorContent = Array.isArray(history) && history.some((m) => m && m.role === 'assistant' && String(m.text || m.prompt || '').length > 80);
+  const fmtWord = (t.match(/\b(pdf|docx|word|xlsx|excel|pptx|powerpoint|zip)\b/i) || [])[1];
+  if (hasPriorContent && fmtWord && /\b(want|need|give|convert|turn|export|make it|into|as a|as an|download)\b/i.test(t)) {
+    const fmtMap = { pdf: 'pdf', docx: 'document', word: 'document', xlsx: 'spreadsheet', excel: 'spreadsheet', pptx: 'presentation', powerpoint: 'presentation', zip: 'zip' };
+    const subtype = fmtMap[fmtWord.toLowerCase()];
+    return { intent: 'creation', subtype, decision: 'EXECUTE', specialist: subtype === 'zip' ? 'developer' : subtype === 'spreadsheet' ? 'analyst' : 'writer', subject: t, missingOptional };
+  }
   if (/\b(zip|archive)\b[^.\n]{0,40}\b(project|files?|folder|package|everything|all|build|create|make)\b/i.test(t) || /\b(package|bundle)\b[^.\n]{0,30}\b(zip|project|files?)\b/i.test(t)) {
     return { intent: 'creation', subtype: 'zip', decision: 'EXECUTE', specialist: 'developer', subject: t, missingOptional };
   }
   if (/\b(powerpoint|pptx|slides?|presentation|deck)\b/i.test(t) && /\b(create|make|generate|build|prepare)\b/i.test(t)) {
     return { intent: 'creation', subtype: 'presentation', decision: 'EXECUTE', specialist: 'writer', subject: t, missingOptional };
   }
-  if (/\b(pdf)\b/i.test(t) && /\b(create|make|generate|convert|export|build)\b/i.test(t)) {
+  if (/\b(pdf)\b/i.test(t) && /\b(create|make|generate|convert|export|build|want|need|turn|give)\b/i.test(t)) {
     return { intent: 'creation', subtype: 'pdf', decision: 'EXECUTE', specialist: 'writer', subject: t, missingOptional };
   }
-  if (/\b(word|docx|document|cv|resume)\b/i.test(t) && /\b(create|make|generate|build|write|draft)\b/i.test(t)) {
+  if (/\b(word|docx|document|cv|resume)\b/i.test(t) && /\b(create|make|generate|build|write|draft|design|prepare)\b/i.test(t)) {
     return { intent: 'creation', subtype: 'document', decision: 'EXECUTE', specialist: 'writer', subject: t, missingOptional };
   }
   if (/\b(write|draft|create|generate|build|make|prepare|send)\b[^.\n]{0,40}\b(essay|email|letter|plan|proposal|report|website|app|invoice|cv|resume|story|article|business plan)\b/i.test(t)) {
@@ -1327,6 +1341,20 @@ export function autoConfigureRequest(text, history, attachment, currentMode) {
   // 4d. FILE GENERATION intents (document/PDF/spreadsheet/presentation/ZIP):
   // produce a real downloadable artifact via the generation engines.
   if (intentInfo.intent === 'creation' && ['document', 'pdf', 'spreadsheet', 'presentation', 'zip', 'diagram', 'chart'].includes(intentInfo.subtype)) {
+    const fileStop = new Set('i create make generate build want need give turn convert export pdf docx word document excel spreadsheet xlsx powerpoint pptx presentation slides slide deck zip project file files report a an the me my please about of for on it this that into as cv resume'.split(' '));
+    const substantive = (raw.toLowerCase().match(/[a-z0-9]+/g) || []).filter((w) => !fileStop.has(w));
+    const hasPrior = Array.isArray(history) && history.some((m) => m && m.role === 'assistant' && String(m.text || m.prompt || '').length > 80);
+    if (!substantive.length && !hasPrior) {
+      return {
+        action: 'chat',
+        prompt: raw,
+        format,
+        askBeforeGenerating: true,
+        hint: 'The user asked for a file but gave no subject or content for it. Do NOT invent a document. Reply with ONE short question asking what the file should contain — e.g. "What should the PDF say? Tell me the topic or paste the content and I\'ll turn it into a real downloadable PDF." Never claim you cannot generate files.',
+        reason: 'file_clarity_ask',
+        intent: intentInfo,
+      };
+    }
     return {
       action: 'file_generate',
       kind: intentInfo.subtype,

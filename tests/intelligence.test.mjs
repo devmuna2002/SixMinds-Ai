@@ -364,6 +364,20 @@ check('file-generation', 'plain essay request stays chat creation (no file)',
   autoConfigureRequest('write an essay about climate change', [], null, 'chat').action === 'chat');
 check('file-generation', 'soccer picture unaffected by creation routing',
   autoConfigureRequest('generate a picture of kids playing soccer', [], null, 'chat').action === 'image_generate');
+const cvHist = [
+  { role: 'user', text: 'Write a CV for a software developer from Harare' },
+  { role: 'assistant', text: 'Tinashe Moyo — Software Developer CV. EDUCATION: Advanced Level Certificate, completed 2023. EXPERIENCE: React Native and Node.js developer at a Harare software studio. REFERENCES: Available upon request. '.repeat(2) },
+];
+const followPdf = autoConfigureRequest('I want a pdf', cvHist, null, 'chat');
+check('file-generation', 'follow-up "I want a pdf" after CV content -> file_generate/pdf',
+  followPdf.action === 'file_generate' && followPdf.kind === 'pdf');
+const barePdf = autoConfigureRequest('I want a pdf', [], null, 'chat');
+check('file-generation', 'bare "I want a pdf" with no content asks for subject first',
+  barePdf.action === 'chat' && barePdf.reason === 'file_clarity_ask');
+check('file-generation', '"Design a CV for a teacher" -> document file',
+  autoConfigureRequest('Design a CV for a teacher', [], null, 'chat').kind === 'document');
+check('file-generation', '"turn this into a Word document" after content -> document file',
+  autoConfigureRequest('turn this into a Word document', cvHist, null, 'chat').kind === 'document');
 
 // ---------- Report (quality scoring over deterministic engines) ----------
 console.log('\n===== LIX INTELLIGENCE EVALUATION =====');
