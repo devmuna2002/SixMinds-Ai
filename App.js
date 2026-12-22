@@ -5540,6 +5540,7 @@ function AppShell() {
             <Pressable style={styles.plusSheet} onPress={() => {}}>
               <View style={styles.sheetGrabberWrap}><View style={styles.sheetGrabber} /></View>
 
+              <ScrollView style={{ flexShrink: 1 }} contentContainerStyle={{ paddingBottom: 10 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
               <View style={styles.plusQuickRow}>
                 <Pressable
                   onPress={() => { setModeMenuOpen(false); setTimeout(() => pickAttachment(), 180); }}
@@ -5565,6 +5566,7 @@ function AppShell() {
               </View>
 
               <View style={styles.plusList}>
+                <Text style={styles.plusSectionLabel}>MODES</Text>
                 {MODES.map((md) => {
                   const active = mode === md.id;
                   return (
@@ -5581,6 +5583,7 @@ function AppShell() {
                     </Pressable>
                   );
                 })}
+                <Text style={styles.plusSectionLabel}>DESIGN</Text>
                 <Pressable
                   onPress={() => {
                     setModeMenuOpen(false);
@@ -5607,6 +5610,7 @@ function AppShell() {
                   <Text style={[styles.plusListTitle, { flex: 1 }]}>Flier · A6 Print Size</Text>
                   <Ionicons name="chevron-forward" size={17} color="#71717a" />
                 </Pressable>
+                <Text style={styles.plusSectionLabel}>CREATE FILES</Text>
                 {[
                   { icon: 'document-text-outline', color: '#93c5fd', label: 'Create document (DOCX)', starter: 'Create a Word document: ' },
                   { icon: 'document-outline', color: '#f87171', label: 'Create PDF', starter: 'Create a PDF report: ' },
@@ -5635,6 +5639,7 @@ function AppShell() {
                   <Ionicons name="chevron-forward" size={17} color="#71717a" />
                 </Pressable>
               </View>
+              </ScrollView>
             </Pressable>
           </Pressable>
         </Modal>
@@ -7211,6 +7216,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
     paddingTop: 10,
     paddingBottom: 30,
+    maxHeight: '88%',
   },
   plusQuickRow: {
     flexDirection: 'row',
@@ -7250,6 +7256,15 @@ const styles = StyleSheet.create({
     fontSize: 15.5,
     fontWeight: '600',
     color: '#f4f4f5',
+  },
+  plusSectionLabel: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    letterSpacing: 1.2,
+    color: '#71717a',
+    paddingHorizontal: 14,
+    marginTop: 12,
+    marginBottom: 2,
   },
 
   // Image generation centered percentage loader (borderless)

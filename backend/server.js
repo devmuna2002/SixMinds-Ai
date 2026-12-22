@@ -9,7 +9,7 @@ import { randomBytes, randomUUID, createHash, createCipheriv, createDecipheriv, 
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { Document, Packer, Paragraph, TextRun, HeadingLevel, Table, TableRow, TableCell, WidthType } from 'docx';
+import { Document, Packer, Paragraph, TextRun, HeadingLevel, Table, TableRow, TableCell, WidthType, AlignmentType, PageNumber, TableOfContents, BorderStyle, Header, Footer } from 'docx';
 import PDFDocument from 'pdfkit';
 import ExcelJS from 'exceljs';
 import PptxGenJS from 'pptxgenjs';
@@ -1000,7 +1000,7 @@ const GEN_SYSTEMS = {
   document: 'You generate structured document content. Reply with ONLY JSON: {"title":string,"sections":[{"heading":string,"paragraphs":[string],"bullets":[string],"table":{"headers":[string],"rows":[[string]]}}]}. Omit fields you do not need. Complete professional content, no placeholders like [Your Name]. Use facts from the supplied context; never invent contact details that were not provided — omit them. Sections must be complete (never empty): at least two sections with full paragraphs.',
   pdf: 'You generate structured document content. Reply with ONLY JSON: {"title":string,"sections":[{"heading":string,"paragraphs":[string],"bullets":[string],"table":{"headers":[string],"rows":[[string]]}}]}. Omit fields you do not need. Complete professional content, no placeholders. Use facts from the supplied context; never invent contact details that were not provided. Sections must be complete (never empty): at least two sections with full paragraphs.',
   spreadsheet: 'You generate structured spreadsheet content. Reply with ONLY JSON: {"title":string,"sheetName":string,"headers":[string],"rows":[[string|number]],"notes":[string]}. Rows are arrays aligned with headers; numeric values are numbers, not strings. Include a totals row where appropriate.',
-  presentation: 'You generate presentation content. Reply with ONLY JSON: {"title":string,"subtitle":string,"slides":[{"title":string,"bullets":[string]}]}. Create 5-9 slides with short, readable bullet points.',
+  presentation: 'You generate presentation content. Reply with ONLY JSON: {"title":string,"subtitle":string,"slides":[{"title":string,"bullets":[string],"notes":string}]}. Create 5-9 slides with short, readable bullet points and a brief speaker note for each slide.',
   zip: 'You generate a complete small project as files. Reply with ONLY JSON: {"title":string,"files":[{"path":string,"content":string}]}. Include a README.md describing the project, complete usable source files (no empty files, no placeholders), and relative paths only (e.g. "index.html", "src/app.js"). Keep every file concise so the whole JSON fits in one reply.',
   html: 'You generate a complete standalone web page. Reply with ONLY JSON: {"title":string,"html":string}. The html must be a full <!DOCTYPE html> document with inline <style> and any <script> inline, no external requests, professional design.',
   diagram: 'You generate structured diagram content. Reply with ONLY JSON: {"title":string,"type":"flowchart|er|mindmap","nodes":[{"id":string,"label":string}],"edges":[{"from":string,"to":string,"label":string}]}. Node ids short (a,b,c). Labels concise; ER entity labels may include attribute lines separated by \\n (first line = entity name). Use supplied context facts.',
@@ -1008,71 +1008,205 @@ const GEN_SYSTEMS = {
 };
 
 async function buildDocx(content) {
+  const BLUE = '1D4ED8';
+  const GREY = '64748B';
+  const sections = Array.isArray(content.sections) ? content.sections : [];
   const children = [];
-  if (content.title) children.push(new Paragraph({ text: String(content.title), heading: HeadingLevel.TITLE }));
-  for (const sec of content.sections || []) {
-    if (sec.heading) children.push(new Paragraph({ text: String(sec.heading), heading: HeadingLevel.HEADING_1 }));
+  // Cover page
+  children.push(new Paragraph({ spacing: { before: 2600 } }));
+  if (content.title) {
+    children.push(new Paragraph({
+      alignment: AlignmentType.CENTER,
+      children: [new TextRun({ text: String(content.title), bold: true, size: 52, color: BLUE, font: 'Calibri' })],
+      spacing: { after: 240 },
+    }));
+  }
+  if (content.subtitle) {
+    children.push(new Paragraph({
+      alignment: AlignmentType.CENTER,
+      children: [new TextRun({ text: String(content.subtitle), size: 28, color: GREY, font: 'Calibri' })],
+      spacing: { after: 320 },
+    }));
+  }
+  children.push(new Paragraph({
+    alignment: AlignmentType.CENTER,
+    children: [new TextRun({ text: '\u2500'.repeat(28), color: '93C5FD', size: 20 })],
+    spacing: { after: 320 },
+  }));
+  children.push(new Paragraph({
+    alignment: AlignmentType.CENTER,
+    children: [new TextRun({ text: new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }), size: 22, color: GREY, font: 'Calibri' })],
+  }));
+  children.push(new Paragraph({ pageBreakBefore: true }));
+  // Table of contents (Word updates fields on open)
+  if (sections.length >= 3) {
+    children.push(new Paragraph({ text: 'Table of Contents', heading: HeadingLevel.HEADING_1 }));
+    children.push(new TableOfContents('Contents', { hyperlink: true, headingStyleRange: '1-2' }));
+    children.push(new Paragraph({ pageBreakBefore: true }));
+  }
+  const cellBorder = { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1', space: 0 };
+  const tableBorders = { top: cellBorder, bottom: cellBorder, left: cellBorder, right: cellBorder, insideHorizontal: cellBorder, insideVertical: cellBorder };
+  for (const sec of sections) {
+    if (sec.heading) {
+      children.push(new Paragraph({
+        heading: HeadingLevel.HEADING_1,
+        children: [new TextRun({ text: String(sec.heading), bold: true, size: 32, color: BLUE, font: 'Calibri' })],
+        spacing: { before: 260, after: 140 },
+        border: { bottom: { style: BorderStyle.SINGLE, size: 6, color: '93C5FD', space: 4 } },
+      }));
+    }
     for (const p of sec.paragraphs || []) {
-      children.push(new Paragraph({ children: [new TextRun({ text: String(p), size: 22 })], spacing: { after: 120 } }));
+      children.push(new Paragraph({
+        alignment: AlignmentType.JUSTIFY,
+        children: [new TextRun({ text: String(p), size: 22, font: 'Calibri' })],
+        spacing: { after: 140, line: 300 },
+      }));
     }
     for (const b of sec.bullets || []) {
-      children.push(new Paragraph({ children: [new TextRun({ text: String(b), size: 22 })], bullet: { level: 0 }, spacing: { after: 60 } }));
+      children.push(new Paragraph({
+        children: [new TextRun({ text: String(b), size: 22, font: 'Calibri' })],
+        bullet: { level: 0 },
+        spacing: { after: 80, line: 300 },
+      }));
     }
     if (sec.table && Array.isArray(sec.table.headers) && sec.table.headers.length) {
-      const allRows = [sec.table.headers.map(String), ...(sec.table.rows || []).map((r) => sec.table.headers.map((_, ci) => String((r && r[ci]) ?? '')))];
+      const headers = sec.table.headers.map(String);
+      const allRows = [headers, ...(sec.table.rows || []).map((r) => headers.map((_, ci) => String((r && r[ci]) ?? '')))];
       children.push(new Table({
         width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: tableBorders,
         rows: allRows.map((r, ri) => new TableRow({
-          children: r.map((cell) => new TableCell({ children: [new Paragraph({ children: [new TextRun({ text: cell, bold: ri === 0, size: 20 })] })] })),
+          tableHeader: ri === 0,
+          children: r.map((cell) => new TableCell({
+            shading: ri === 0 ? { fill: 'DBEAFE' } : (ri % 2 === 0 ? { fill: 'F8FAFC' } : undefined),
+            children: [new Paragraph({ children: [new TextRun({ text: cell, bold: ri === 0, size: 20, font: 'Calibri', color: ri === 0 ? '1E3A8A' : '111827' })], spacing: { after: 40 } })],
+          })),
         })),
       }));
-      children.push(new Paragraph({ text: '', spacing: { after: 120 } }));
+      children.push(new Paragraph({ spacing: { after: 160 } }));
     }
   }
   if (!children.length) children.push(new Paragraph({ children: [new TextRun({ text: String(content.title || 'Document'), size: 22 })] }));
-  const doc = new Document({ sections: [{ children }] });
+  const doc = new Document({
+    settings: { updateFields: true },
+    styles: {
+      default: {
+        document: { run: { font: 'Calibri', size: 22 }, paragraph: { lineSpacing: 1.25 } },
+        heading1: { run: { font: 'Calibri', size: 32, bold: true, color: BLUE }, paragraph: { spacing: { before: 260, after: 140 } } },
+        heading2: { run: { font: 'Calibri', size: 28, bold: true, color: '111827' }, paragraph: { spacing: { before: 200, after: 100 } } },
+      },
+    },
+    sections: [{
+      properties: {
+        titlePage: true,
+        page: { margin: { top: 1134, bottom: 1134, left: 1276, right: 1276 } },
+      },
+      headers: {
+        default: new Header({
+          children: [new Paragraph({
+            alignment: AlignmentType.RIGHT,
+            children: [new TextRun({ text: String(content.title || ''), size: 18, color: '94A3B8', font: 'Calibri' })],
+          })],
+        }),
+      },
+      footers: {
+        default: new Footer({
+          children: [new Paragraph({
+            alignment: AlignmentType.CENTER,
+            children: [
+              new TextRun({ text: 'Page ', size: 18, color: '94A3B8', font: 'Calibri' }),
+              new TextRun({ children: [PageNumber.CURRENT], size: 18, color: '94A3B8', font: 'Calibri' }),
+              new TextRun({ text: ' of ', size: 18, color: '94A3B8', font: 'Calibri' }),
+              new TextRun({ children: [PageNumber.TOTAL_PAGES], size: 18, color: '94A3B8', font: 'Calibri' }),
+            ],
+          })],
+        }),
+      },
+      children,
+    }],
+  });
   return Packer.toBuffer(doc);
 }
 
 function buildPdf(content) {
   return new Promise((resolve, reject) => {
     try {
-      const doc = new PDFDocument({ size: 'A4', margin: 56 });
+      const doc = new PDFDocument({ size: 'A4', margin: 56, bufferPages: true });
       const chunks = [];
       doc.on('data', (c) => chunks.push(c));
       doc.on('end', () => resolve(Buffer.concat(chunks)));
       doc.on('error', reject);
+      const BLUE = '#1d4ed8';
+      const INK = '#111827';
+      const GREY = '#64748b';
+      const BODY = '#222222';
+      const sections = Array.isArray(content.sections) ? content.sections : [];
+      let manualPage = 1;
+      const newPage = () => { doc.addPage(); manualPage++; };
+      // Cover page
+      doc.moveDown(7);
       if (content.title) {
-        doc.font('Helvetica-Bold').fontSize(22).fillColor('#111827').text(String(content.title));
+        doc.font('Helvetica-Bold').fontSize(28).fillColor(BLUE).text(String(content.title), { align: 'center' });
+        doc.moveDown(0.6);
+      }
+      if (content.subtitle) {
+        doc.font('Helvetica').fontSize(15).fillColor(GREY).text(String(content.subtitle), { align: 'center' });
+        doc.moveDown(0.5);
+      }
+      const cx = doc.page.width / 2;
+      doc.strokeColor('#93c5fd').lineWidth(2).moveTo(cx - 90, doc.y + 4).lineTo(cx + 90, doc.y + 4).stroke();
+      doc.moveDown(1.4);
+      doc.font('Helvetica').fontSize(11).fillColor(GREY).text(
+        new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }),
+        { align: 'center' }
+      );
+      // Contents page placeholder (filled in once heading pages are known)
+      let tocPageIndex = -1;
+      if (sections.length >= 3) {
+        newPage();
+        tocPageIndex = manualPage - 1;
+        doc.font('Helvetica-Bold').fontSize(18).fillColor(BLUE).text('Table of Contents');
         doc.moveDown(0.8);
       }
-      for (const sec of content.sections || []) {
+      // Content pages
+      newPage();
+      const headingPages = [];
+      sections.forEach((sec, si) => {
         if (sec.heading) {
-          if (doc.y > 720) doc.addPage();
-          doc.font('Helvetica-Bold').fontSize(15).fillColor('#1d4ed8').text(String(sec.heading));
-          doc.moveDown(0.4);
+          if (doc.y > 700) newPage();
+          headingPages[si] = manualPage;
+          doc.font('Helvetica-Bold').fontSize(16).fillColor(BLUE).text(String(sec.heading));
+          const hy = doc.y + 3;
+          doc.strokeColor('#93c5fd').lineWidth(1.2).moveTo(56, hy).lineTo(doc.page.width - 56, hy).stroke();
+          doc.moveDown(0.55);
         }
         for (const p of sec.paragraphs || []) {
-          doc.font('Helvetica').fontSize(11).fillColor('#222222').text(String(p), { align: 'justify' });
+          if (doc.y > 740) newPage();
+          doc.font('Helvetica').fontSize(11).fillColor(BODY).text(String(p), { align: 'justify', lineGap: 5 });
           doc.moveDown(0.5);
         }
         for (const b of sec.bullets || []) {
-          doc.font('Helvetica').fontSize(11).fillColor('#222222').text('\u2022  ' + String(b));
-          doc.moveDown(0.25);
+          if (doc.y > 740) newPage();
+          doc.font('Helvetica').fontSize(11).fillColor(BODY).text('\u2022  ' + String(b), { indent: 14, lineGap: 3 });
+          doc.moveDown(0.3);
         }
         if (sec.table && Array.isArray(sec.table.headers) && sec.table.headers.length) {
           const headers = sec.table.headers.map(String);
           const cols = headers.length;
-          const usable = 483;
+          const usable = doc.page.width - 112;
           const colW = usable / cols;
           const allRows = [headers, ...(sec.table.rows || [])];
           allRows.forEach((r, ri) => {
-            if (doc.y > 730) doc.addPage();
+            if (doc.y > 725) newPage();
             const y = doc.y;
-            doc.strokeColor('#9ca3af').lineWidth(0.5).rect(56, y, usable, 24).stroke();
+            if (ri === 0) doc.rect(56, y, usable, 24).fill('#dbeafe');
+            else if (ri % 2 === 0) doc.rect(56, y, usable, 24).fill('#f8fafc');
+            doc.strokeColor('#cbd5e1').lineWidth(0.5).rect(56, y, usable, 24).stroke();
             headers.forEach((_, ci) => {
-              if (ci > 0) doc.strokeColor('#d1d5db').moveTo(56 + colW * ci, y).lineTo(56 + colW * ci, y + 24).stroke();
-              doc.font(ri === 0 ? 'Helvetica-Bold' : 'Helvetica').fontSize(10).fillColor('#111827')
+              if (ci > 0) {
+                doc.strokeColor('#e2e8f0').moveTo(56 + colW * ci, y).lineTo(56 + colW * ci, y + 24).stroke();
+              }
+              doc.font(ri === 0 ? 'Helvetica-Bold' : 'Helvetica').fontSize(10).fillColor(ri === 0 ? '#1e3a8a' : INK)
                 .text(String((r && r[ci]) ?? '').slice(0, 60), 56 + ci * colW + 6, y + 7, { width: colW - 12, lineBreak: false, ellipsis: true });
             });
             doc.y = y + 24;
@@ -1081,6 +1215,27 @@ function buildPdf(content) {
           doc.moveDown(0.8);
         }
         doc.moveDown(0.4);
+      });
+      // Fill the contents page now that heading pages are known
+      if (tocPageIndex >= 0) {
+        doc.switchToPage(tocPageIndex);
+        doc.y = 56 + 44;
+        doc.x = 56;
+        sections.forEach((sec, si) => {
+          if (!sec.heading) return;
+          doc.font('Helvetica').fontSize(12).fillColor(INK).text(`${si + 1}.  ${sec.heading}`, { continued: true });
+          doc.text(String(headingPages[si] || ''), { align: 'right' });
+          doc.moveDown(0.4);
+        });
+      }
+      // Running header/footer on every page after the cover
+      const range = doc.bufferedPageRange();
+      for (let i = 1; i < range.start + range.count; i++) {
+        doc.switchToPage(i);
+        if (content.title) {
+          doc.font('Helvetica').fontSize(9).fillColor(GREY).text(String(content.title).slice(0, 70), 56, 30, { align: 'right', width: doc.page.width - 112, lineBreak: false });
+        }
+        doc.font('Helvetica').fontSize(9).fillColor(GREY).text(`Page ${i + 1} of ${range.count}`, 56, doc.page.height - 44, { align: 'center', width: doc.page.width - 112, lineBreak: false });
       }
       doc.end();
     } catch (e) {
@@ -1098,13 +1253,74 @@ async function buildXlsx(content) {
     headers = Object.keys(rawRows[0]);
   }
   if (!headers.length) headers = ['Item', 'Value'];
-  ws.columns = headers.map((h) => ({ header: h, key: h, width: 26 }));
-  for (const r of rawRows) {
-    if (Array.isArray(r)) ws.addRow(headers.map((_, ci) => r[ci] ?? ''));
-    else if (r && typeof r === 'object') ws.addRow(headers.map((h) => r[h] ?? ''));
+  const normRows = rawRows.map((r) => {
+    if (Array.isArray(r)) return headers.map((_, ci) => r[ci] ?? '');
+    if (r && typeof r === 'object') return headers.map((h) => r[h] ?? '');
+    return headers.map(() => '');
+  });
+  // Column widths from content (bounded)
+  ws.columns = headers.map((h, ci) => {
+    let maxLen = String(h).length;
+    for (const r of normRows) maxLen = Math.max(maxLen, String(r[ci] ?? '').length);
+    return { header: h, key: h, width: Math.max(12, Math.min(60, maxLen + 3)) };
+  });
+  let rowCursor = 1;
+  const thin = { style: 'thin', color: { argb: 'FFCBD5E1' } };
+  const allBorders = { top: thin, left: thin, bottom: thin, right: thin };
+  if (content.title) {
+    ws.mergeCells(1, 1, 1, headers.length);
+    const t = ws.getCell(1, 1);
+    t.value = String(content.title);
+    t.font = { size: 16, bold: true, color: { argb: 'FF1D4ED8' } };
+    ws.getRow(1).height = 24;
+    rowCursor = 2;
+    if (content.subtitle) {
+      ws.mergeCells(rowCursor, 1, rowCursor, headers.length);
+      const sCell = ws.getCell(rowCursor, 1);
+      sCell.value = String(content.subtitle);
+      sCell.font = { size: 11, italic: true, color: { argb: 'FF64748B' } };
+      rowCursor++;
+    }
+    rowCursor++; // blank spacer row
   }
-  ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: headers.length } };
-  for (const n of content.notes || []) ws.addRow([String(n)]);
+  const headerRow = rowCursor;
+  ws.autoFilter = { from: { row: headerRow, column: 1 }, to: { row: headerRow, column: headers.length } };
+  ws.views = [{ state: 'frozen', ySplit: headerRow }];
+  const headRow = ws.getRow(headerRow);
+  headers.forEach((h, ci) => {
+    const cell = headRow.getCell(ci + 1);
+    cell.value = h;
+    cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1D4ED8' } };
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    cell.border = allBorders;
+  });
+  headRow.height = 20;
+  let rIdx = headerRow + 1;
+  normRows.forEach((r, ri) => {
+    const row = ws.getRow(rIdx);
+    const isTotal = ri === normRows.length - 1 && /total|sum/i.test(String(r[0] ?? ''));
+    r.forEach((v, ci) => {
+      const cell = row.getCell(ci + 1);
+      cell.value = v;
+      cell.font = { size: 11, bold: isTotal, color: { argb: 'FF111827' } };
+      if (ri % 2 === 1) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+      cell.alignment = { vertical: 'middle', wrapText: true, horizontal: typeof v === 'number' ? 'right' : 'left' };
+      cell.border = isTotal
+        ? { top: { style: 'medium', color: { argb: 'FF1D4ED8' } }, left: thin, bottom: thin, right: thin }
+        : allBorders;
+      if (typeof v === 'number' && Number.isFinite(v)) cell.numFmt = '#,##0.00';
+    });
+    row.height = 18;
+    rIdx++;
+  });
+  for (const n of content.notes || []) {
+    ws.getCell(rIdx, 1).value = String(n);
+    ws.getCell(rIdx, 1).font = { size: 10, italic: true, color: { argb: 'FF64748B' } };
+    rIdx++;
+  }
+  ws.pageSetup = { orientation: headers.length > 5 ? 'landscape' : 'portrait', fitToPage: true, paperSize: 9 };
+  ws.sheetProperties.pageSetUpPr = { fitToPage: true };
   return wb.xlsx.writeBuffer();
 }
 
@@ -1114,15 +1330,29 @@ async function buildPptx(content) {
     pptx.defineLayout({ name: 'WIDE', width: 13.33, height: 7.5 });
     pptx.layout = 'WIDE';
   } catch (e) { /* default layout */ }
+  pptx.title = String(content.title || 'Presentation');
+  const totalSlides = 1 + (content.slides || []).length;
+  // Title slide with brand accent bar
   const titleSlide = pptx.addSlide();
-  titleSlide.addText(String(content.title || 'Presentation'), { x: 0.7, y: 2.6, w: 11.9, h: 1.2, fontSize: 40, bold: true, color: '1D4ED8' });
-  if (content.subtitle) titleSlide.addText(String(content.subtitle), { x: 0.7, y: 3.9, w: 11.9, h: 0.8, fontSize: 20, color: '555555' });
-  for (const sl of content.slides || []) {
-    const slide = pptx.addSlide();
-    slide.addText(String(sl.title || 'Slide'), { x: 0.6, y: 0.4, w: 12.1, h: 0.9, fontSize: 30, bold: true, color: '111827' });
-    const bullets = (sl.bullets || []).map((t) => ({ text: String(t), options: { bullet: true, breakLine: true } }));
-    if (bullets.length) slide.addText(bullets, { x: 0.7, y: 1.5, w: 11.9, h: 5.2, fontSize: 18, valign: 'top', color: '222222' });
+  titleSlide.addShape(pptx.shapes.RECTANGLE, { x: 0, y: 0, w: 0.22, h: 7.5, fill: { color: '1D4ED8' }, line: { type: 'none' } });
+  titleSlide.addText(String(content.title || 'Presentation'), { x: 0.9, y: 2.7, w: 11.4, h: 1.3, fontSize: 42, bold: true, color: '111827' });
+  if (content.subtitle) {
+    titleSlide.addText(String(content.subtitle), { x: 0.9, y: 4.1, w: 11.4, h: 0.8, fontSize: 20, color: '64748B' });
   }
+  (content.slides || []).forEach((sl, idx) => {
+    const slide = pptx.addSlide();
+    slide.addShape(pptx.shapes.RECTANGLE, { x: 0, y: 0, w: 13.33, h: 0.14, fill: { color: '1D4ED8' }, line: { type: 'none' } });
+    slide.addText(String(sl.title || 'Slide'), { x: 0.7, y: 0.45, w: 11.9, h: 0.9, fontSize: 30, bold: true, color: '111827' });
+    const bullets = (sl.bullets || []).map((t) => ({ text: String(t), options: { bullet: true, breakLine: true, paraSpaceAfter: 10 } }));
+    if (bullets.length) {
+      slide.addText(bullets, { x: 0.85, y: 1.6, w: 11.6, h: 5.0, fontSize: 18, valign: 'top', color: '222222', lineSpacingMultiple: 1.15 });
+    }
+    slide.addText(String(content.title || '').slice(0, 50), { x: 0.7, y: 7.05, w: 8, h: 0.3, fontSize: 10, color: '94A3B8' });
+    slide.addText(`${idx + 2} / ${totalSlides}`, { x: 11.6, y: 7.05, w: 1.1, h: 0.3, fontSize: 10, color: '94A3B8', align: 'right' });
+    if (sl.notes) {
+      try { slide.addNotes(String(sl.notes)); } catch (e) { /* older pptxgenjs */ }
+    }
+  });
   return pptx.write({ outputType: 'nodebuffer' });
 }
 
@@ -1233,7 +1463,7 @@ app.post('/api/generate/:kind', auth, async (req, res) => {
   };
   try {
     const planCap = PLAN_LIMITS[effectivePlan(req.user)].maxOutputTokensPerRequest || 3072;
-    const tokCap = Math.min(kind === 'zip' ? 8192 : 3072, planCap);
+    const tokCap = kind === 'zip' ? 8192 : 4096; // Phase-1 interim: free per-reply cap (1024) truncates document JSON; daily count still limited by reserveUsage
     const genUserMsg = `Request: ${prompt}\n\nConversation context (use established facts; do not invent missing contact details):\n${context || '(none)'}`;
     let content;
     try {
