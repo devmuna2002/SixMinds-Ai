@@ -1951,6 +1951,34 @@ export async function extractFileContent(file, signal) {
   }
 }
 
+// Send a recorded voice note to the backend Whisper transcription endpoint.
+export async function transcribeAudio(uri, name, signal) {
+  const cleanName = String(name || 'voice-note.m4a');
+  const ext = (cleanName.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase();
+  const mime = ext === 'wav' ? 'audio/wav' : ext === 'mp3' ? 'audio/mpeg' : ext === 'webm' ? 'audio/webm' : ext === 'mp4' ? 'audio/mp4' : 'audio/m4a';
+  const form = new FormData();
+  if (Platform.OS === 'web') {
+    const blob = await (await fetch(uri)).blob();
+    form.append('file', blob, cleanName);
+  } else {
+    form.append('file', { uri, name: cleanName, type: mime });
+  }
+  const deadline = makeDeadline(signal, 120000, 'voice transcription');
+  try {
+    const r = await fetch(state.base + '/api/transcribe', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: form,
+      signal: deadline.signal,
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || `Transcription failed (HTTP ${r.status}).`);
+    return String(d.text || '').trim();
+  } finally {
+    deadline.dispose();
+  }
+}
+
 // Download a generated artifact to a local file (authenticated, owner-scoped
 // on the server) so it can be opened/shared from the device.
 export async function downloadArtifact(artifactId, filename) {

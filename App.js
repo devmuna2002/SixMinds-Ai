@@ -29,6 +29,7 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
+import { useAudioRecorder, useAudioPlayer, useAudioPlayerStatus, RecordingPresets, requestRecordingPermissionsAsync, setAudioModeAsync } from 'expo-audio';
 import * as Speech from 'expo-speech';
 import * as Sharing from 'expo-sharing';
 import { WebView } from 'react-native-webview';
@@ -304,6 +305,79 @@ const fileBrandName = (fmt) => (FILE_BRANDS[String(fmt || '').toLowerCase()] || 
 
 // Full-screen generation takeover (reference design): dark-to-blue
 // gradient, dotted-orbit loader, big headline, live percentage + subject.
+function RecordingBars() {
+  const wave = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.timing(wave, { toValue: 4, duration: 900, easing: Easing.linear, useNativeDriver: true })
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [wave]);
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, height: 22 }}>
+      {[0, 1, 2, 3, 4].map((i) => (
+        <Animated.View
+          key={i}
+          style={{
+            width: 4,
+            height: 18,
+            borderRadius: 2,
+            backgroundColor: '#60a5fa',
+            transform: [{
+              scaleY: wave.interpolate({ inputRange: [i - 0.8, i, i + 0.8], outputRange: [0.35, 1, 0.35], extrapolate: 'clamp' }),
+            }],
+          }}
+        />
+      ))}
+    </View>
+  );
+}
+
+function VoiceBubble({ uri, durationSec, transcript, light = false }) {
+  const player = useAudioPlayer(uri ? { uri } : undefined);
+  const status = useAudioPlayerStatus(player);
+  const playing = !!status.playing;
+  const fmt = (s) => {
+    const sec = Math.max(0, Math.round(Number(s) || 0));
+    return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+  };
+  const BARS = [10, 16, 8, 20, 12, 22, 9, 15, 19, 7, 17, 11, 21, 13, 8, 18, 10, 22, 14, 9, 16, 12, 20, 11];
+  const dur = Number(status.duration) || Number(durationSec) || 0;
+  const progress = dur > 0 ? Math.min(1, (Number(status.currentTime) || 0) / dur) : 0;
+  return (
+    <View style={{ maxWidth: '86%' }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: light ? '#e8e8ec' : '#17171a', borderRadius: 24, paddingHorizontal: 14, paddingVertical: 12 }}>
+        <Pressable
+          onPress={() => { try { if (playing) player.pause(); else player.play(); } catch (e) {} }}
+          hitSlop={8}
+          accessibilityLabel={playing ? 'Pause voice message' : 'Play voice message'}
+          style={{ width: 40, height: 40, borderRadius: 20, backgroundColor: '#3b82f6', alignItems: 'center', justifyContent: 'center' }}
+        >
+          <Ionicons name={playing ? 'pause' : 'play'} size={20} color="#ffffff" />
+        </Pressable>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2.5, height: 26 }}>
+          {BARS.map((h, i) => (
+            <View
+              key={i}
+              style={{
+                width: 3.5,
+                height: h,
+                borderRadius: 2,
+                backgroundColor: (i / BARS.length) <= progress ? '#60a5fa' : (light ? '#a1a1aa' : '#52525b'),
+              }}
+            />
+          ))}
+        </View>
+        <Text style={{ fontSize: 12.5, color: light ? '#52525b' : '#a1a1aa' }}>{fmt(status.currentTime || dur)}</Text>
+      </View>
+      {!!transcript && (
+        <Text style={{ fontSize: 15, lineHeight: 21, color: light ? '#27272a' : '#f4f4f5', marginTop: 8, textAlign: 'right' }}>{transcript}</Text>
+      )}
+    </View>
+  );
+}
+
 function GenerationOverlay({ colors, format = 'JPG', subject = '', onStop }) {
   const [pct, setPct] = useState(4);
   const f1 = useRef(new Animated.Value(0)).current;
@@ -494,6 +568,52 @@ function AppShell() {
   }, []);
   const viewRef = useRef(view);
   viewRef.current = view;
+  // In-chat voice recording (bubbly inline UI, not the full voice screen)
+  const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const [recording, setRecording] = useState(false);
+  const [recSeconds, setRecSeconds] = useState(0);
+  useEffect(() => {
+    if (!recording) return;
+    const t = setInterval(() => setRecSeconds((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, [recording]);
+  const startRecording = async () => {
+    try {
+      const perm = await requestRecordingPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('Microphone permission', 'Allow microphone access so you can send voice messages.');
+        return;
+      }
+      await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+      await recorder.prepareToRecordAsync();
+      recorder.record();
+      setRecSeconds(0);
+      setRecording(true);
+    } catch (e) {
+      Alert.alert('Recording unavailable', 'Could not start recording on this device.');
+    }
+  };
+  const stopRecording = async (shouldSend) => {
+    let uri = null;
+    try { await recorder.stop(); uri = recorder.uri; } catch (e) {}
+    setRecording(false);
+    try { await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true }); } catch (e) {}
+    if (!shouldSend || !uri) return;
+    const secs = recSeconds;
+    try {
+      const persisted = await Ai.persistImageUri(uri);
+      const ext = (String(persisted).match(/\.([a-z0-9]+)$/i) || [])[1] || 'm4a';
+      const name = `voice-note-${Date.now()}.${ext}`;
+      const transcript = await Ai.transcribeAudio(persisted, name);
+      if (!transcript) {
+        Alert.alert('No speech detected', 'I could not hear any words in that recording. Please try again.');
+        return;
+      }
+      send(transcript, { voice: { uri: persisted, name, duration: secs } });
+    } catch (e) {
+      Alert.alert('Transcription failed', e && e.message ? e.message : 'Please try again.');
+    }
+  };
   const [downloadingArtId, setDownloadingArtId] = useState(null);
   const [previewArt, setPreviewArt] = useState(null);
   const [previewExtract, setPreviewExtract] = useState(null);
@@ -1007,6 +1127,9 @@ function AppShell() {
       attachmentUris: att && !att.document ? (att.uris && att.uris.length ? att.uris : [att.uri]) : null,
       fileUri: att && att.document ? att.uri : null,
       fileName: att && att.document ? att.name : null,
+      voiceUri: o.voice ? o.voice.uri : null,
+      voiceName: o.voice ? o.voice.name : null,
+      voiceDuration: o.voice ? o.voice.duration : null,
       imagePrompt: effMode === 'image' ? text : null,
     };
     if (!o.skipUserBubble) pushMessages(convId, [userMsg]);
@@ -1970,6 +2093,23 @@ function AppShell() {
 
   const renderComposerPill = (placeholder, isHome = false) => {
     const hasText = !!input.trim() || !!attachment;
+    if (recording) {
+      return (
+        <View style={styles.recordingBar}>
+          <View style={styles.recordingDot} />
+          <Text style={styles.recordingTime}>{`${Math.floor(recSeconds / 60)}:${String(recSeconds % 60).padStart(2, '0')}`}</Text>
+          <View style={{ flex: 1, alignItems: 'flex-start' }}>
+            <RecordingBars />
+          </View>
+          <Pressable onPress={() => stopRecording(false)} hitSlop={10} accessibilityLabel="Discard recording" style={styles.recordingCancelBtn}>
+            <Ionicons name="trash-outline" size={20} color="#f87171" />
+          </Pressable>
+          <Pressable onPress={() => stopRecording(true)} accessibilityLabel="Send voice message" style={styles.recordingSendBtn}>
+            <Ionicons name="arrow-up" size={21} color="#ffffff" />
+          </Pressable>
+        </View>
+      );
+    }
     return (
       <View>
         {modeMenu}
@@ -2009,7 +2149,7 @@ function AppShell() {
           />
           {hasText ? (
             <>
-              <Pressable onPress={() => { stopListening(); setView('voice'); }} hitSlop={8} style={styles.pillMic} accessibilityLabel="Voice input">
+              <Pressable onPress={() => { stopListening(); startRecording(); }} hitSlop={8} style={styles.pillMic} accessibilityLabel="Record voice message">
                 <Ionicons name="mic-outline" size={24} color="#f4f4f5" />
               </Pressable>
               <Pressable
@@ -2029,13 +2169,13 @@ function AppShell() {
               onPress={() => {
                 if (busy) { send(); return; }
                 stopListening();
-                setView('voice');
+                startRecording();
               }}
               style={[styles.pillVoiceBtn, styles.pillIdleBtn]}
-              accessibilityLabel={busy ? 'Stop' : 'Voice mode'}
+              accessibilityLabel={busy ? 'Stop' : 'Record voice message'}
             >
               <Ionicons
-                name={busy ? 'square-outline' : 'stats-chart'}
+                name={busy ? 'square-outline' : 'mic-outline'}
                 size={busy ? 20 : 21}
                 color="#ffffff"
               />
@@ -2319,13 +2459,17 @@ function AppShell() {
     if (isUser) {
       return (
         <View key={m.id} style={styles.userBubbleRow}>
-          <UserMessageBubble
-            text={m.text}
-            attachmentUri={m.attachmentUri}
-            light={isLightTheme}
-            onLongPress={() => { if (!busy) setMsgMenuTarget(m); }}
-            renderImage={(uri) => <Image source={{ uri }} style={styles.userImage} contentFit="cover" />}
-          />
+          {m.voiceUri ? (
+            <VoiceBubble uri={m.voiceUri} durationSec={m.voiceDuration} transcript={m.text} light={isLightTheme} />
+          ) : (
+            <UserMessageBubble
+              text={m.text}
+              attachmentUri={m.attachmentUri}
+              light={isLightTheme}
+              onLongPress={() => { if (!busy) setMsgMenuTarget(m); }}
+              renderImage={(uri) => <Image source={{ uri }} style={styles.userImage} contentFit="cover" />}
+            />
+          )}
         </View>
       );
     }
@@ -2527,7 +2671,7 @@ function AppShell() {
                         }}
                       >
                         <Text style={{ fontSize: 13, fontWeight: '700', color: '#60a5fa' }}>{sg.label}</Text>
-                        <Ionicons name="arrow-up-right-outline" size={14} color="#60a5fa" />
+                        <Ionicons name="open-outline" size={14} color="#60a5fa" />
                       </Pressable>
                     ))}
                   </View>
@@ -6506,6 +6650,34 @@ const styles = StyleSheet.create({
     borderWidth: 0,
   },
   pillStopBtn: { backgroundColor: '#363638' },
+  recordingBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: 'rgba(59,130,246,0.10)',
+    borderRadius: 34,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    minHeight: 64,
+  },
+  recordingDot: { width: 11, height: 11, borderRadius: 99, backgroundColor: '#ef4444' },
+  recordingTime: { fontFamily: MONO, fontSize: 14, color: '#f4f4f5', minWidth: 46 },
+  recordingCancelBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(248,113,113,0.14)',
+  },
+  recordingSendBtn: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#3b82f6',
+  },
   signOutBtn: {
     marginTop: 16,
     flexDirection: 'row',

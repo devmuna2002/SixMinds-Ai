@@ -14,6 +14,7 @@ import PDFDocument from 'pdfkit';
 import ExcelJS from 'exceljs';
 import PptxGenJS from 'pptxgenjs';
 import JSZip from 'jszip';
+import multer from 'multer';
 import mammoth from 'mammoth';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 
@@ -1815,6 +1816,29 @@ app.post('/api/files/extract', auth, async (req, res) => {
     res.json({ filename, size: buf.length, ...out });
   } catch (e) {
     res.status(e.unsupported ? 415 : 422).json({ error: String(e.message || 'Could not read that file.') });
+  }
+});
+
+const uploadAudio = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
+app.post('/api/transcribe', auth, uploadAudio.single('file'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No audio file received.' });
+  if (!checkSpendingGuards(req.user, res)) return;
+  if (!OPENAI_KEY) return res.status(503).json({ error: 'Voice transcription is not configured on the server (needs OPENAI_API_KEY).' });
+  try {
+    const form = new FormData();
+    form.append('file', new Blob([req.file.buffer], { type: req.file.mimetype || 'audio/m4a' }), req.file.originalname || 'voice-note.m4a');
+    form.append('model', 'whisper-1');
+    const r = await fetch(OPENAI_BASE.replace(/\/$/, '') + '/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${OPENAI_KEY}` },
+      body: form,
+      signal: AbortSignal.timeout(120000),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return res.status(502).json({ error: (d.error && d.error.message) || `Transcription provider returned HTTP ${r.status}.` });
+    res.json({ text: String(d.text || '').trim() });
+  } catch (e) {
+    res.status(502).json({ error: `Transcription failed: ${e.message}` });
   }
 });
 
