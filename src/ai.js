@@ -2057,27 +2057,46 @@ export async function getCurricula(params) {
 }
 
 // Send a recorded voice note to the backend Whisper transcription endpoint.
+// Native: expo-file-system multipart upload (RN fetch rejects plain-object
+// FormData parts with "Unsupported FormDataPart implementation").
 export async function transcribeAudio(uri, name, signal) {
   const cleanName = String(name || 'voice-note.m4a');
   const ext = (cleanName.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase();
   const mime = ext === 'wav' ? 'audio/wav' : ext === 'mp3' ? 'audio/mpeg' : ext === 'webm' ? 'audio/webm' : ext === 'mp4' ? 'audio/mp4' : 'audio/m4a';
-  const form = new FormData();
+  const url = state.base + '/api/transcribe';
   if (Platform.OS === 'web') {
     const blob = await (await fetch(uri)).blob();
+    const form = new FormData();
     form.append('file', blob, cleanName);
-  } else {
-    form.append('file', { uri, name: cleanName, type: mime });
+    const deadline = makeDeadline(signal, 120000, 'voice transcription');
+    try {
+      const r = await fetch(url, { method: 'POST', headers: authHeaders(), body: form, signal: deadline.signal });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || `Transcription failed (HTTP ${r.status}).`);
+      return String(d.text || '').trim();
+    } finally {
+      deadline.dispose();
+    }
   }
+  const task = FileSystem.createUploadTask(url, uri, {
+    httpMethod: 'POST',
+    uploadType: FileSystem.FileSystemUploadType.MULTIPART,
+    fieldName: 'file',
+    mimeType: mime,
+    parameters: { filename: cleanName },
+    headers: authHeaders(),
+  });
   const deadline = makeDeadline(signal, 120000, 'voice transcription');
+  const onAbort = () => { try { task.cancelAsync(); } catch (e) {} };
+  if (deadline.signal && deadline.signal.addEventListener) deadline.signal.addEventListener('abort', onAbort, { once: true });
   try {
-    const r = await fetch(state.base + '/api/transcribe', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: form,
-      signal: deadline.signal,
-    });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.error || `Transcription failed (HTTP ${r.status}).`);
+    const res = await task.uploadAsync();
+    if (!res || res.status >= 400) {
+      let msg = `Transcription failed (HTTP ${res ? res.status : 'network'}).`;
+      try { const d = JSON.parse(res.body || '{}'); if (d.error) msg = d.error; } catch (e) {}
+      throw new Error(msg);
+    }
+    const d = JSON.parse(res.body || '{}');
     return String(d.text || '').trim();
   } finally {
     deadline.dispose();

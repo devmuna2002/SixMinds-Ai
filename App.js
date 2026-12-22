@@ -1344,13 +1344,18 @@ function AppShell() {
       let liveText = siteInfo.text || '';
       let liveUrls = siteInfo.urls || [];
       let liveIsSearch = false;
+      let liveSources = null;
       if (!liveText && Ai.shouldWebSearch(text, route && route.intent)) {
         setBusyFor(convId, 'Searching the web…');
         try {
           const ds = await Ai.deepSearch(text, signal);
-          if (ds && ds.text) { liveText = ds.text; liveUrls = ds.urls; liveIsSearch = true; }
+          if (ds && ds.text) { liveText = ds.text; liveUrls = ds.urls; liveIsSearch = true; liveSources = (ds.results || []).slice(0, 6).map((r) => ({ title: r.title, url: r.url, source: r.source, trusted: !!r.trusted })); }
         } catch (e) {}
         setBusyFor(convId, 'Thinking…');
+      }
+      if (!liveSources && siteInfo && Array.isArray(siteInfo.results) && siteInfo.results.length) {
+        liveSources = siteInfo.results.filter((r) => r && (r.url || r.finalUrl)).slice(0, 6)
+          .map((r) => ({ title: r.title || r.finalUrl || r.url, url: r.finalUrl || r.url }));
       }
       if (liveText) {
         history.splice(olderTranscript ? 1 : 0, 0, {
@@ -1399,7 +1404,7 @@ function AppShell() {
       patchConv(convId, (c) => ({
         ...c,
         updatedAt: Date.now(),
-        messages: c.messages.map((m) => m.id === streamingId ? { ...m, text: safeReply, streaming: false } : m),
+        messages: c.messages.map((m) => m.id === streamingId ? { ...m, text: safeReply, streaming: false, ...(liveSources && liveSources.length ? { sources: liveSources } : {}) } : m),
       }));
     } catch (e) {
       fail(e);
@@ -2709,6 +2714,44 @@ function AppShell() {
                 onSuggestion={(suggestion) => { if (!busy) send(suggestion, { modeOverride: 'chat' }); else { setInput(suggestion); focusComposer(); } }}
               />
             )}
+            {!!m.sources && m.sources.length ? (
+              <View style={{ marginTop: 12 }}>
+                <Text style={{ fontSize: 11.5, fontWeight: '700', letterSpacing: 0.9, color: uiTheme.sub, marginBottom: 8 }}>SOURCES</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10, paddingBottom: 4 }}>
+                  {m.sources.map((s, si) => {
+                    let host = '';
+                    try { host = new URL(s.url).hostname.replace(/^www\./, ''); } catch (e) {}
+                    return (
+                      <Pressable
+                        key={`${s.url}-${si}`}
+                        onPress={() => { try { Linking.openURL(s.url); } catch (e) {} }}
+                        style={{
+                          width: 200,
+                          backgroundColor: isLightTheme ? '#ffffff' : '#17171a',
+                          borderRadius: 16,
+                          padding: 12,
+                          gap: 8,
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+                          {host ? (
+                            <Image
+                              source={{ uri: `https://icons.duckduckgo.com/ip3/${host}.ico` }}
+                              style={{ width: 18, height: 18, borderRadius: 4 }}
+                              contentFit="contain"
+                            />
+                          ) : null}
+                          <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, fontWeight: '700', color: '#60a5fa' }}>{host || 'Source'}</Text>
+                          {!!s.trusted && <Ionicons name="shield-checkmark-outline" size={14} color="#4ade80" />}
+                          <Ionicons name="open-outline" size={13} color="#60a5fa" />
+                        </View>
+                        <Text numberOfLines={2} style={{ fontSize: 13, lineHeight: 18, color: uiTheme.text }}>{s.title || s.url}</Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+            ) : null}
             {m.kind === 'chat' && !!m.text && !m.streaming && (
               <>
                 <MessageActions
