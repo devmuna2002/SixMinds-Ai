@@ -899,7 +899,7 @@ export function DotOrbitLoader({ size = 170 }) {
   }, [spin]);
   const rotate = spin.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] });
   const rotateRev = spin.interpolate({ inputRange: [0, 1], outputRange: ['360deg', '0deg'] });
-  const blues = ['#2563eb', '#3b82f6', '#60a5fa', '#93c5fd', '#3b82f6'];
+  const blues = ['#3b82f6', '#60a5fa', '#93c5fd', '#60a5fa', '#3b82f6'];
   const ring = (count, radius, dot) =>
     Array.from({ length: count }, (_, i) => {
       const a = (i / count) * Math.PI * 2;
@@ -923,7 +923,7 @@ export function DotOrbitLoader({ size = 170 }) {
   return (
     <View style={{ width: size, height: size }}>
       <Animated.View style={{ position: 'absolute', width: size, height: size, transform: [{ rotateZ: rotate }] }}>
-        {ring(14, size * 0.38, 10)}
+        {ring(14, size * 0.38, 11)}
       </Animated.View>
       <Animated.View style={{ position: 'absolute', width: size, height: size, transform: [{ rotateZ: rotateRev }] }}>
         {ring(10, size * 0.22, 6)}

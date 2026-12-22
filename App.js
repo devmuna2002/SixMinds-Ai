@@ -435,10 +435,10 @@ function GenerationOverlay({ colors, format = 'JPG', subject = '', onStop }) {
   const stageText = pct < 35 ? 'Preparing' : pct < 75 ? 'Generating' : 'Finishing';
   const fmtLabel = String(format || 'JPG').toUpperCase();
   const headline = {
-    fontSize: 46,
-    lineHeight: 50,
+    fontSize: 34,
+    lineHeight: 40,
     fontWeight: '800',
-    letterSpacing: -0.8,
+    letterSpacing: -0.6,
     color: '#ffffff',
     textShadowColor: 'rgba(0,0,0,0.55)',
     textShadowOffset: { width: 0, height: 2 },
@@ -466,33 +466,51 @@ function GenerationOverlay({ colors, format = 'JPG', subject = '', onStop }) {
         >
           <Ionicons name="close" size={21} color="#ffffff" />
         </Pressable>
-        <View style={{ flex: 1, justifyContent: 'center', paddingHorizontal: 30 }}>
-          <View style={{ alignSelf: 'center', marginBottom: 38 }}>
-            <DotOrbitLoader size={172} />
-          </View>
-          <Animated.View style={lineAnim(f1)}>
-            <Text style={headline}>here's</Text>
-          </Animated.View>
-          <Animated.View style={lineAnim(f2)}>
-            <Text style={[headline, { color: '#6ea8ff' }]}>something</Text>
-          </Animated.View>
-          <Animated.View style={lineAnim(f3)}>
-            <Text style={headline}>just for you</Text>
-            <Text style={{ fontSize: 14.5, lineHeight: 21, color: 'rgba(255,255,255,0.92)', marginTop: 16, maxWidth: 320, textShadowColor: 'rgba(0,0,0,0.6)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 8 }}>
-              Sit back, relax, and let SixMinds do the thinking.
-            </Text>
-            <Text
-              style={{ fontSize: 13.5, fontWeight: '600', color: '#ffffff', marginTop: 18, textShadowColor: 'rgba(0,0,0,0.6)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 8 }}
-              accessibilityLiveRegion="polite"
-            >
-              {`${stageText} ${fmtLabel} flier… ${pct}%`}
-            </Text>
-            {!!subject && (
-              <Text numberOfLines={2} style={{ fontSize: 12.5, lineHeight: 17, color: 'rgba(255,255,255,0.75)', marginTop: 5, maxWidth: 340, textShadowColor: 'rgba(0,0,0,0.6)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 8 }}>
-                {`“${subject}”`}
+        <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 24 }}>
+          <View
+            style={{
+              width: '100%',
+              maxWidth: 360,
+              backgroundColor: 'rgba(8,10,16,0.84)',
+              borderRadius: 28,
+              borderWidth: 1,
+              borderColor: 'rgba(255,255,255,0.12)',
+              paddingHorizontal: 26,
+              paddingVertical: 30,
+              shadowColor: '#000000',
+              shadowOpacity: 0.5,
+              shadowRadius: 24,
+              shadowOffset: { width: 0, height: 10 },
+              elevation: 14,
+            }}
+          >
+            <View style={{ alignSelf: 'center', marginBottom: 24 }}>
+              <DotOrbitLoader size={150} />
+            </View>
+            <Animated.View style={lineAnim(f1)}>
+              <Text style={headline}>here's</Text>
+            </Animated.View>
+            <Animated.View style={lineAnim(f2)}>
+              <Text style={[headline, { color: '#6ea8ff' }]}>something</Text>
+            </Animated.View>
+            <Animated.View style={lineAnim(f3)}>
+              <Text style={headline}>just for you</Text>
+              <Text style={{ fontSize: 14.5, lineHeight: 21, color: 'rgba(255,255,255,0.92)', marginTop: 14, textShadowColor: 'rgba(0,0,0,0.6)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 8 }}>
+                Sit back, relax, and let SixMinds do the thinking.
               </Text>
-            )}
-          </Animated.View>
+              <Text
+                style={{ fontSize: 13.5, fontWeight: '600', color: '#ffffff', marginTop: 16, textShadowColor: 'rgba(0,0,0,0.6)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 8 }}
+                accessibilityLiveRegion="polite"
+              >
+                {`${stageText} ${fmtLabel} flier… ${pct}%`}
+              </Text>
+              {!!subject && (
+                <Text numberOfLines={2} style={{ fontSize: 12.5, lineHeight: 17, color: 'rgba(255,255,255,0.75)', marginTop: 5, textShadowColor: 'rgba(0,0,0,0.6)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 8 }}>
+                  {`“${subject}”`}
+                </Text>
+              )}
+            </Animated.View>
+          </View>
         </View>
       </View>
     </Modal>
