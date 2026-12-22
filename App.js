@@ -387,6 +387,26 @@ function VoiceBubble({ uri, durationSec, transcript, light = false }) {
   );
 }
 
+// Assistant reply entrance: gentle fade + rise when a message first appears.
+function FadeInMessage({ children, style }) {
+  const v = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    const anim = Animated.spring(v, { toValue: 1, friction: 7, tension: 90, useNativeDriver: true });
+    anim.start();
+    return () => anim.stop();
+  }, [v]);
+  return (
+    <Animated.View
+      style={[style, {
+        opacity: v,
+        transform: [{ translateY: v.interpolate({ inputRange: [0, 1], outputRange: [14, 0] }) }],
+      }]}
+    >
+      {children}
+    </Animated.View>
+  );
+}
+
 function GenerationOverlay({ colors, format = 'JPG', subject = '', onStop }) {
   const [pct, setPct] = useState(4);
   const f1 = useRef(new Animated.Value(0)).current;
@@ -577,6 +597,10 @@ function AppShell() {
   }, []);
   const viewRef = useRef(view);
   viewRef.current = view;
+  // Send-button press spring (squash on press-in, bounce back on release)
+  const sendBtnScale = useRef(new Animated.Value(1)).current;
+  const sendBtnIn = () => Animated.spring(sendBtnScale, { toValue: 0.8, useNativeDriver: true, speed: 50, bounciness: 0 }).start();
+  const sendBtnOut = () => Animated.spring(sendBtnScale, { toValue: 1, friction: 5, tension: 160, useNativeDriver: true }).start();
   // In-chat voice recording (bubbly inline UI, not the full voice screen)
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
   const [recording, setRecording] = useState(false);
@@ -2171,8 +2195,10 @@ function AppShell() {
           <Pressable onPress={() => stopRecording(false)} hitSlop={10} accessibilityLabel="Discard recording" style={styles.recordingCancelBtn}>
             <Ionicons name="trash-outline" size={20} color="#f87171" />
           </Pressable>
-          <Pressable onPress={() => stopRecording(true)} accessibilityLabel="Send voice message" style={styles.recordingSendBtn}>
-            <Ionicons name="arrow-up" size={21} color="#ffffff" />
+          <Pressable onPress={() => stopRecording(true)} onPressIn={sendBtnIn} onPressOut={sendBtnOut} accessibilityLabel="Send voice message" style={styles.recordingSendBtn}>
+            <Animated.View style={{ transform: [{ scale: sendBtnScale }] }}>
+              <Ionicons name="arrow-up" size={21} color="#ffffff" />
+            </Animated.View>
           </Pressable>
         </View>
       );
@@ -2221,14 +2247,18 @@ function AppShell() {
               </Pressable>
               <Pressable
                 onPress={() => send()}
+                onPressIn={sendBtnIn}
+                onPressOut={sendBtnOut}
                 style={[styles.pillVoiceBtn, !busy ? styles.pillSendActive : styles.pillStopBtn]}
                 accessibilityLabel={busy ? 'Stop' : 'Send'}
               >
-                <Ionicons
-                  name={busy ? 'square-outline' : 'arrow-up'}
-                  size={busy ? 20 : 22}
-                  color="#ffffff"
-                />
+                <Animated.View style={{ transform: [{ scale: sendBtnScale }] }}>
+                  <Ionicons
+                    name={busy ? 'square-outline' : 'arrow-up'}
+                    size={busy ? 20 : 22}
+                    color="#ffffff"
+                  />
+                </Animated.View>
               </Pressable>
             </>
           ) : (
@@ -2542,7 +2572,7 @@ function AppShell() {
     }
 
     return (
-      <View key={m.id} style={styles.assistantBlock}>
+      <FadeInMessage key={m.id} style={styles.assistantBlock}>
         {m.kind === 'note' ? (
           <Text style={styles.noteTxt}>{m.text}</Text>
         ) : m.kind === 'error' ? (() => {
@@ -2812,7 +2842,7 @@ function AppShell() {
             )}
           </>
         )}
-      </View>
+      </FadeInMessage>
     );
   };
 

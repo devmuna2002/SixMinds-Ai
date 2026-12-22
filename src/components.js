@@ -550,6 +550,36 @@ function syntaxLine(line) {
   return out;
 }
 
+// Animated equalizer shown on the read-aloud button while TTS is speaking.
+export function SpeakingBars({ color = '#60a5fa' }) {
+  const wave = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.timing(wave, { toValue: 3, duration: 720, easing: Easing.linear, useNativeDriver: true })
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [wave]);
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2.5, height: 18 }}>
+      {[0, 1, 2].map((i) => (
+        <Animated.View
+          key={i}
+          style={{
+            width: 3.5,
+            height: 14,
+            borderRadius: 2,
+            backgroundColor: color,
+            transform: [{
+              scaleY: wave.interpolate({ inputRange: [i - 0.8, i, i + 0.8], outputRange: [0.3, 1, 0.3], extrapolate: 'clamp' }),
+            }],
+          }}
+        />
+      ))}
+    </View>
+  );
+}
+
 // Crisp Feather icon action bar with real working actions, press highlights,
 // active pill states, speechRate support, and a full More (...) menu.
 export function MessageActions({ text, onEdit, onRegenerate, speechRate = 1.0, compactUser = false }) {
@@ -644,7 +674,7 @@ export function MessageActions({ text, onEdit, onRegenerate, speechRate = 1.0, c
         accessibilityLabel={speaking ? 'Stop reading aloud' : 'Read aloud'}
         style={({ pressed }) => [btnStyle(speaking, 'rgba(96,165,250,0.18)'), pressed && styles.actionPressed]}
       >
-        <Feather name={speaking ? 'square' : 'volume-2'} size={19} color={speaking ? '#60a5fa' : '#d4d4d8'} />
+        {speaking ? <SpeakingBars /> : <Feather name="volume-2" size={19} color="#d4d4d8" />}
       </Pressable>
 
       <Pressable
