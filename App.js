@@ -33,7 +33,7 @@ import { useAudioRecorder, useAudioPlayer, useAudioPlayerStatus, RecordingPreset
 import * as Speech from 'expo-speech';
 import * as Sharing from 'expo-sharing';
 import { WebView } from 'react-native-webview';
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Ai from './src/ai';
 import { AvatarDot, ChatIcon, COLORS, DotOrbitLoader, InfinityLoader, LixSpark, MessageActions, Orb, StreamRichMessage, ThinkingTimeline, UserMessageBubble, WorkingLoader } from './src/components';
