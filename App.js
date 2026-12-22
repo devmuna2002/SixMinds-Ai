@@ -314,15 +314,33 @@ const fileBrandName = (fmt) => (FILE_BRANDS[String(fmt || '').toLowerCase()] || 
 
 // Full-screen generation takeover (reference design): dark-to-blue
 // gradient, dotted-orbit loader, big headline, live percentage + subject.
-function RecordingBars() {
+function RecordingBars({ level }) {
   const wave = useRef(new Animated.Value(0)).current;
+  const [hist, setHist] = useState([]);
+  const live = typeof level === 'number' && Number.isFinite(level);
   useEffect(() => {
+    if (live) setHist((h) => [...h.slice(-17), level]);
+  }, [level, live]);
+  useEffect(() => {
+    if (live) return;
     const loop = Animated.loop(
       Animated.timing(wave, { toValue: 4, duration: 900, easing: Easing.linear, useNativeDriver: true })
     );
     loop.start();
     return () => loop.stop();
-  }, [wave]);
+  }, [wave, live]);
+  if (live) {
+    const arr = [...hist];
+    while (arr.length < 18) arr.unshift(-60);
+    return (
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, height: 22 }}>
+        {arr.slice(-18).map((db, i) => {
+          const norm = Math.max(0.08, Math.min(1, (db + 60) / 60));
+          return <View key={i} style={{ width: 4, height: Math.round(4 + norm * 17), borderRadius: 2, backgroundColor: '#60a5fa' }} />;
+        })}
+      </View>
+    );
+  }
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, height: 22 }}>
       {[0, 1, 2, 3, 4].map((i) => (
@@ -343,7 +361,7 @@ function RecordingBars() {
   );
 }
 
-function VoiceBubble({ uri, durationSec, transcript, light = false }) {
+function VoiceBubble({ uri, durationSec, transcript, peaks, light = false }) {
   const player = useAudioPlayer(uri ? { uri } : undefined);
   const status = useAudioPlayerStatus(player);
   const playing = !!status.playing;
@@ -351,7 +369,14 @@ function VoiceBubble({ uri, durationSec, transcript, light = false }) {
     const sec = Math.max(0, Math.round(Number(s) || 0));
     return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
   };
-  const BARS = [10, 16, 8, 20, 12, 22, 9, 15, 19, 7, 17, 11, 21, 13, 8, 18, 10, 22, 14, 9, 16, 12, 20, 11];
+  const BARS = (() => {
+    if (Array.isArray(peaks) && peaks.length) {
+      const arr = peaks.slice(-24).map((p) => Math.round(5 + Math.max(0, Math.min(1, Number(p) || 0)) * 17));
+      while (arr.length < 24) arr.unshift(8);
+      return arr;
+    }
+    return [10, 16, 8, 20, 12, 22, 9, 15, 19, 7, 17, 11, 21, 13, 8, 18, 10, 22, 14, 9, 16, 12, 20, 11];
+  })();
   const dur = Number(status.duration) || Number(durationSec) || 0;
   const progress = dur > 0 ? Math.min(1, (Number(status.currentTime) || 0) / dur) : 0;
   return (
@@ -380,8 +405,13 @@ function VoiceBubble({ uri, durationSec, transcript, light = false }) {
         </View>
         <Text style={{ fontSize: 12.5, color: light ? '#52525b' : '#a1a1aa' }}>{fmt(status.currentTime || dur)}</Text>
       </View>
-      {!!transcript && (
+      {transcript ? (
         <Text style={{ fontSize: 15, lineHeight: 21, color: light ? '#27272a' : '#f4f4f5', marginTop: 8, textAlign: 'right' }}>{transcript}</Text>
+      ) : (
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8, justifyContent: 'flex-end' }}>
+          <ActivityIndicator size="small" color="#60a5fa" />
+          <Text style={{ fontSize: 13, color: light ? '#52525b' : '#a1a1aa' }}>Transcribing…</Text>
+        </View>
       )}
     </View>
   );
@@ -622,9 +652,19 @@ function AppShell() {
   const sendBtnIn = () => Animated.spring(sendBtnScale, { toValue: 0.8, useNativeDriver: true, speed: 50, bounciness: 0 }).start();
   const sendBtnOut = () => Animated.spring(sendBtnScale, { toValue: 1, friction: 5, tension: 160, useNativeDriver: true }).start();
   // In-chat voice recording (bubbly inline UI, not the full voice screen)
-  const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const meterHistRef = useRef([]);
+  const [meterLevel, setMeterLevel] = useState(null);
+  const recorder = useAudioRecorder(
+    { ...RecordingPresets.HIGH_QUALITY, isMeteringEnabled: true },
+    (status) => {
+      if (status && typeof status.metering === 'number') {
+        const norm = Math.max(0, Math.min(1, (status.metering + 60) / 60));
+        meterHistRef.current = [...meterHistRef.current.slice(-47), Math.round(norm * 100) / 100];
+        setMeterLevel(status.metering);
+      }
+    }
+  );
   const [recording, setRecording] = useState(false);
-  const [transcribing, setTranscribing] = useState(false);
   const [recSeconds, setRecSeconds] = useState(0);
   useEffect(() => {
     if (!recording) return;
@@ -640,6 +680,8 @@ function AppShell() {
         return;
       }
       // Show the recording UI immediately — don't wait on session setup.
+      meterHistRef.current = [];
+      setMeterLevel(null);
       setRecSeconds(0);
       setRecording(true);
       await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
@@ -674,22 +716,18 @@ function AppShell() {
       return;
     }
     const secs = recSeconds;
-    setTranscribing(true);
+    const peaks = [...meterHistRef.current];
+    meterHistRef.current = [];
+    setMeterLevel(null);
     try {
       const persisted = await Ai.persistImageUri(uri);
       const ext = (String(persisted).match(/\.([a-z0-9]+)$/i) || [])[1] || 'm4a';
       const name = `voice-note-${Date.now()}.${ext}`;
-      const transcript = await Ai.transcribeAudio(persisted, name);
-      if (!transcript) {
-        setTranscribing(false);
-        Alert.alert('No speech detected', 'I could not hear any words in that recording. Please try again.');
-        return;
-      }
-      setTranscribing(false);
-      send(transcript, { voice: { uri: persisted, name, duration: secs } });
+      // Sent instantly like a text message — transcription happens inside
+      // runGeneration while the voice bubble is already on screen.
+      send('', { voice: { uri: persisted, name, duration: secs, peaks } });
     } catch (e) {
-      setTranscribing(false);
-      Alert.alert('Transcription failed', e && e.message ? e.message : 'Please try again.');
+      Alert.alert('Voice message failed', e && e.message ? e.message : 'Please try again.');
     }
   };
   const [downloadingArtId, setDownloadingArtId] = useState(null);
@@ -1232,6 +1270,7 @@ function AppShell() {
       voiceUri: o.voice ? o.voice.uri : null,
       voiceName: o.voice ? o.voice.name : null,
       voiceDuration: o.voice ? o.voice.duration : null,
+      voicePeaks: o.voice ? o.voice.peaks || null : null,
       imagePrompt: effMode === 'image' ? text : null,
     };
     if (!o.skipUserBubble) pushMessages(convId, [userMsg]);
@@ -1265,6 +1304,19 @@ function AppShell() {
     try {
       const convForRoute = conversations.find((c) => c.id === convId) || activeConv || { messages: [] };
       const historyForRoute = o.baseMessages ? o.baseMessages : (convForRoute.messages || []);
+      // Voice note sent instantly: its bubble is already on screen.
+      // Transcribe now and patch the transcript onto the message, then
+      // route/respond exactly like a typed message.
+      if (o.voice && !text) {
+        setBusyFor(convId, 'Transcribing…');
+        const transcript = await Ai.transcribeAudio(o.voice.uri, o.voice.name, signal);
+        if (!transcript) throw new Error('No speech detected in that voice message. Please try again.');
+        text = transcript;
+        patchConv(convId, (c) => ({
+          ...c,
+          messages: c.messages.map((m) => (m.id === userMsg.id ? { ...m, text: transcript } : m)),
+        }));
+      }
       const route = Ai.autoConfigureRequest(text, historyForRoute, att, effMode);
 
       // Attached document: extract its real contents now and persist an
@@ -1515,7 +1567,7 @@ function AppShell() {
       focusComposer();
       return;
     }
-    if (!text && !attachment) return;
+    if (!text && !attachment && !(opts && opts.voice)) return;
     setImagePromptAsk(false);
     setModeMenuOpen(false);
     setView('chat');
@@ -2211,32 +2263,22 @@ function AppShell() {
 
   const renderComposerPill = (placeholder, isHome = false) => {
     const hasText = !!input.trim() || !!attachment;
-    if (recording || transcribing) {
+    if (recording) {
       return (
         <View style={styles.recordingBar}>
-          {transcribing ? (
-            <>
-              <ActivityIndicator size="small" color="#60a5fa" />
-              <Text style={styles.recordingTime}>Transcribing…</Text>
-              <View style={{ flex: 1 }} />
-            </>
-          ) : (
-            <>
-              <View style={styles.recordingDot} />
-              <Text style={styles.recordingTime}>{`${Math.floor(recSeconds / 60)}:${String(recSeconds % 60).padStart(2, '0')}`}</Text>
-              <View style={{ flex: 1, alignItems: 'flex-start' }}>
-                <RecordingBars />
-              </View>
-              <Pressable onPress={() => stopRecording(false)} hitSlop={10} accessibilityLabel="Discard recording" style={styles.recordingCancelBtn}>
-                <Ionicons name="trash-outline" size={20} color="#f87171" />
-              </Pressable>
-              <Pressable onPress={() => stopRecording(true)} onPressIn={sendBtnIn} onPressOut={sendBtnOut} accessibilityLabel="Send voice message" style={styles.recordingSendBtn}>
-                <Animated.View style={{ transform: [{ scale: sendBtnScale }] }}>
-                  <Ionicons name="arrow-up" size={21} color="#ffffff" />
-                </Animated.View>
-              </Pressable>
-            </>
-          )}
+          <View style={styles.recordingDot} />
+          <Text style={styles.recordingTime}>{`${Math.floor(recSeconds / 60)}:${String(recSeconds % 60).padStart(2, '0')}`}</Text>
+          <View style={{ flex: 1, alignItems: 'flex-start' }}>
+            <RecordingBars level={meterLevel} />
+          </View>
+          <Pressable onPress={() => stopRecording(false)} hitSlop={10} accessibilityLabel="Discard recording" style={styles.recordingCancelBtn}>
+            <Ionicons name="trash-outline" size={20} color="#f87171" />
+          </Pressable>
+          <Pressable onPress={() => stopRecording(true)} onPressIn={sendBtnIn} onPressOut={sendBtnOut} accessibilityLabel="Send voice message" style={styles.recordingSendBtn}>
+            <Animated.View style={{ transform: [{ scale: sendBtnScale }] }}>
+              <Ionicons name="arrow-up" size={21} color="#ffffff" />
+            </Animated.View>
+          </Pressable>
         </View>
       );
     }
@@ -2292,7 +2334,7 @@ function AppShell() {
               >
                 <Animated.View style={{ transform: [{ scale: sendBtnScale }] }}>
                   <Ionicons
-                    name={busy ? 'square-outline' : 'arrow-up'}
+                    name={busy ? 'square' : 'arrow-up'}
                     size={busy ? 20 : 22}
                     color="#ffffff"
                   />
@@ -2310,7 +2352,7 @@ function AppShell() {
               accessibilityLabel={busy ? 'Stop' : 'Record voice message'}
             >
               <Ionicons
-                name={busy ? 'square-outline' : 'mic-outline'}
+                name={busy ? 'square' : 'mic-outline'}
                 size={busy ? 20 : 21}
                 color="#ffffff"
               />
@@ -2595,7 +2637,7 @@ function AppShell() {
       return (
         <View key={m.id} style={styles.userBubbleRow}>
           {m.voiceUri ? (
-            <VoiceBubble uri={m.voiceUri} durationSec={m.voiceDuration} transcript={m.text} light={isLightTheme} />
+            <VoiceBubble uri={m.voiceUri} durationSec={m.voiceDuration} transcript={m.text} peaks={m.voicePeaks} light={isLightTheme} />
           ) : (
             <UserMessageBubble
               text={m.text}
