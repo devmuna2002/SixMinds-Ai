@@ -86,6 +86,34 @@ existing architecture — no rebuild, auth/API/models/DB/history preserved.
 - Subtype sizes: business card landscape preset (1050×600) alongside
   square social (1080×1080) and A6 print.
 
+## Universal Creation System — Phase 1 (this round)
+- **Generation engines (backend, real libraries):** DOCX (`docx`), PDF
+  (`pdfkit`), XLSX (`exceljs`), PPTX (`pptxgenjs`), ZIP (`jszip`, with
+  path-traversal guard), HTML. Content is drafted by the configured chat
+  model as structured JSON (`callChatJson`, one strict-JSON retry), then
+  rendered, **validated** (PDF header; OOXML parts via JSZip; size floor)
+  and stored per-user under `backend/storage/generated/<userId>/`.
+- **Artifact manager:** `generation_jobs` + `artifacts` tables (SQLite),
+  `POST /api/generate/:kind`, `GET /api/artifacts`,
+  `GET /api/artifacts/:id/download` + `DELETE` — all authenticated and
+  owner-scoped (cross-user download/delete verified 404 live).
+- **Usage (Phase 1 interim):** one `chat` unit reserved per generation,
+  refunded on failure; output tokens clamped to the plan cap — so large
+  ZIP projects need Starter+ (or a raised env cap). Proper per-format
+  `generation_usage` quotas are Phase 5.
+- **Client:** creation intents (document/pdf/spreadsheet/presentation/zip)
+  route to `file_generate`; artifact cards render inline in chat with
+  format/size/validated status and an authenticated Download → device
+  share flow; + menu gained Create rows (DOCX/PDF/Excel/PowerPoint/ZIP).
+- **Live-verified:** CV DOCX (9.6 KB, validated), PDF report (7 KB),
+  café budget XLSX (7.5 KB), marketing PPTX (92 KB), project ZIP —
+  all downloadable with correct signatures. Evaluation suite 213/213.
+- **Not yet (Phases 2–5, honestly pending):** Mermaid/Graphviz diagram
+  rendering + SVG/PNG export, charts from uploaded spreadsheets, HTML
+  preview sandbox + code execution workspace, Visual Speaking mode,
+  background job queue (endpoints are synchronous in Phase 1), artifact
+  revision/versioning UI, file library screen, per-format quotas.
+
 ## UI additions (this round)
 - Chat top bar: transparent with dark→transparent fade gradient; capsule
   transparent. Text input pill fully transparent.

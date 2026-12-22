@@ -9,6 +9,11 @@ import { randomBytes, randomUUID, createHash, createCipheriv, createDecipheriv, 
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { Document, Packer, Paragraph, TextRun, HeadingLevel, Table, TableRow, TableCell, WidthType } from 'docx';
+import PDFDocument from 'pdfkit';
+import ExcelJS from 'exceljs';
+import PptxGenJS from 'pptxgenjs';
+import JSZip from 'jszip';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, '.env') });
@@ -923,6 +928,335 @@ app.post('/api/web-search', auth, async (req, res) => {
     .slice(0, 8)
     .map((item) => { const { _score, _idx, ...rest } = item; return { ...rest, trusted: _score >= 25 }; });
   res.json({ query, results: ranked });
+});
+
+// ---- Universal creation: file generation engines + artifact manager ----
+// Phase 1: document (DOCX), PDF, spreadsheet (XLSX), presentation (PPTX),
+// ZIP project and HTML artifacts. Content is drafted by the configured chat
+// model as structured JSON, rendered by real document libraries, validated,
+// stored per-user, and served through authenticated download endpoints.
+// Usage (Phase 1): one 'chat' unit reserved per generation, refunded on
+// failure (proper per-format generation quotas land with Phase 5).
+const GEN_STORAGE_DIR = path.join(__dirname, 'storage', 'generated');
+fs.mkdirSync(GEN_STORAGE_DIR, { recursive: true });
+db.exec(`
+CREATE TABLE IF NOT EXISTS generation_jobs (
+  id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
+  prompt TEXT, error_message TEXT, created_at TEXT NOT NULL, completed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS artifacts (
+  id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, job_id TEXT, filename TEXT NOT NULL,
+  format TEXT NOT NULL, mime_type TEXT NOT NULL, storage_path TEXT NOT NULL,
+  file_size INTEGER NOT NULL, validation_status TEXT, created_at TEXT NOT NULL
+);`);
+
+async function callChatJson(system, userText, maxTokens = 3072) {
+  const useOpenAI = (PRIMARY_AI_PROVIDER === 'openai' || !!OPENAI_KEY) && !!OPENAI_KEY;
+  const apiKey = useOpenAI ? OPENAI_KEY : POLLINATIONS_KEY;
+  if (!apiKey) throw new Error('AI provider is not configured on the server.');
+  const base = useOpenAI ? OPENAI_BASE : POLLINATIONS_BASE;
+  const r = await fetch(base.replace(/\/$/, '') + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify({
+      model: LUNA_MODEL,
+      stream: false,
+      max_completion_tokens: maxTokens,
+      messages: [{ role: 'system', content: system }, { role: 'user', content: userText }],
+    }),
+    signal: AbortSignal.timeout(120000),
+  });
+  const d = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(`AI provider returned HTTP ${r.status}.`);
+  const content = d && d.choices && d.choices[0] && d.choices[0].message ? String(d.choices[0].message.content || '') : '';
+  const cleaned = content.replace(/```(?:json)?/gi, '').trim();
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new Error('AI did not return structured content for the file.');
+  return JSON.parse(cleaned.slice(start, end + 1));
+}
+
+function genSlug(s) {
+  const slug = String(s || 'file').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  return slug || 'file';
+}
+function genExtMime(kind) {
+  switch (kind) {
+    case 'document': return ['docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'];
+    case 'pdf': return ['pdf', 'application/pdf'];
+    case 'spreadsheet': return ['xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'];
+    case 'presentation': return ['pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'];
+    case 'zip': return ['zip', 'application/zip'];
+    case 'html': return ['html', 'text/html'];
+    default: return ['txt', 'text/plain'];
+  }
+}
+
+const GEN_SYSTEMS = {
+  document: 'You generate structured document content. Reply with ONLY JSON: {"title":string,"sections":[{"heading":string,"paragraphs":[string],"bullets":[string],"table":{"headers":[string],"rows":[[string]]}}]}. Omit fields you do not need. Complete professional content, no placeholders like [Your Name]. Use facts from the supplied context; never invent contact details that were not provided — omit them.',
+  pdf: 'You generate structured document content. Reply with ONLY JSON: {"title":string,"sections":[{"heading":string,"paragraphs":[string],"bullets":[string],"table":{"headers":[string],"rows":[[string]]}}]}. Omit fields you do not need. Complete professional content, no placeholders. Use facts from the supplied context; never invent contact details that were not provided.',
+  spreadsheet: 'You generate structured spreadsheet content. Reply with ONLY JSON: {"title":string,"sheetName":string,"headers":[string],"rows":[[string|number]],"notes":[string]}. Rows are arrays aligned with headers; numeric values are numbers, not strings. Include a totals row where appropriate.',
+  presentation: 'You generate presentation content. Reply with ONLY JSON: {"title":string,"subtitle":string,"slides":[{"title":string,"bullets":[string]}]}. Create 5-9 slides with short, readable bullet points.',
+  zip: 'You generate a complete small project as files. Reply with ONLY JSON: {"title":string,"files":[{"path":string,"content":string}]}. Include a README.md describing the project, complete usable source files (no empty files, no placeholders), and relative paths only (e.g. "index.html", "src/app.js"). Keep every file concise so the whole JSON fits in one reply.',
+  html: 'You generate a complete standalone web page. Reply with ONLY JSON: {"title":string,"html":string}. The html must be a full <!DOCTYPE html> document with inline <style> and any <script> inline, no external requests, professional design.',
+};
+
+async function buildDocx(content) {
+  const children = [];
+  if (content.title) children.push(new Paragraph({ text: String(content.title), heading: HeadingLevel.TITLE }));
+  for (const sec of content.sections || []) {
+    if (sec.heading) children.push(new Paragraph({ text: String(sec.heading), heading: HeadingLevel.HEADING_1 }));
+    for (const p of sec.paragraphs || []) {
+      children.push(new Paragraph({ children: [new TextRun({ text: String(p), size: 22 })], spacing: { after: 120 } }));
+    }
+    for (const b of sec.bullets || []) {
+      children.push(new Paragraph({ children: [new TextRun({ text: String(b), size: 22 })], bullet: { level: 0 }, spacing: { after: 60 } }));
+    }
+    if (sec.table && Array.isArray(sec.table.headers) && sec.table.headers.length) {
+      const allRows = [sec.table.headers.map(String), ...(sec.table.rows || []).map((r) => sec.table.headers.map((_, ci) => String((r && r[ci]) ?? '')))];
+      children.push(new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        rows: allRows.map((r, ri) => new TableRow({
+          children: r.map((cell) => new TableCell({ children: [new Paragraph({ children: [new TextRun({ text: cell, bold: ri === 0, size: 20 })] })] })),
+        })),
+      }));
+      children.push(new Paragraph({ text: '', spacing: { after: 120 } }));
+    }
+  }
+  if (!children.length) children.push(new Paragraph({ children: [new TextRun({ text: String(content.title || 'Document'), size: 22 })] }));
+  const doc = new Document({ sections: [{ children }] });
+  return Packer.toBuffer(doc);
+}
+
+function buildPdf(content) {
+  return new Promise((resolve, reject) => {
+    try {
+      const doc = new PDFDocument({ size: 'A4', margin: 56 });
+      const chunks = [];
+      doc.on('data', (c) => chunks.push(c));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+      if (content.title) {
+        doc.font('Helvetica-Bold').fontSize(22).fillColor('#111827').text(String(content.title));
+        doc.moveDown(0.8);
+      }
+      for (const sec of content.sections || []) {
+        if (sec.heading) {
+          if (doc.y > 720) doc.addPage();
+          doc.font('Helvetica-Bold').fontSize(15).fillColor('#1d4ed8').text(String(sec.heading));
+          doc.moveDown(0.4);
+        }
+        for (const p of sec.paragraphs || []) {
+          doc.font('Helvetica').fontSize(11).fillColor('#222222').text(String(p), { align: 'justify' });
+          doc.moveDown(0.5);
+        }
+        for (const b of sec.bullets || []) {
+          doc.font('Helvetica').fontSize(11).fillColor('#222222').text('\u2022  ' + String(b));
+          doc.moveDown(0.25);
+        }
+        if (sec.table && Array.isArray(sec.table.headers) && sec.table.headers.length) {
+          const headers = sec.table.headers.map(String);
+          const cols = headers.length;
+          const usable = 483;
+          const colW = usable / cols;
+          const allRows = [headers, ...(sec.table.rows || [])];
+          allRows.forEach((r, ri) => {
+            if (doc.y > 730) doc.addPage();
+            const y = doc.y;
+            doc.strokeColor('#9ca3af').lineWidth(0.5).rect(56, y, usable, 24).stroke();
+            headers.forEach((_, ci) => {
+              if (ci > 0) doc.strokeColor('#d1d5db').moveTo(56 + colW * ci, y).lineTo(56 + colW * ci, y + 24).stroke();
+              doc.font(ri === 0 ? 'Helvetica-Bold' : 'Helvetica').fontSize(10).fillColor('#111827')
+                .text(String((r && r[ci]) ?? '').slice(0, 60), 56 + ci * colW + 6, y + 7, { width: colW - 12, lineBreak: false, ellipsis: true });
+            });
+            doc.y = y + 24;
+            doc.x = 56;
+          });
+          doc.moveDown(0.8);
+        }
+        doc.moveDown(0.4);
+      }
+      doc.end();
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+async function buildXlsx(content) {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet(String(content.sheetName || 'Sheet1').slice(0, 31) || 'Sheet1');
+  let headers = Array.isArray(content.headers) ? content.headers.map(String) : [];
+  const rawRows = Array.isArray(content.rows) ? content.rows : [];
+  if (!headers.length && rawRows.length && rawRows[0] && typeof rawRows[0] === 'object' && !Array.isArray(rawRows[0])) {
+    headers = Object.keys(rawRows[0]);
+  }
+  if (!headers.length) headers = ['Item', 'Value'];
+  ws.columns = headers.map((h) => ({ header: h, key: h, width: 26 }));
+  for (const r of rawRows) {
+    if (Array.isArray(r)) ws.addRow(headers.map((_, ci) => r[ci] ?? ''));
+    else if (r && typeof r === 'object') ws.addRow(headers.map((h) => r[h] ?? ''));
+  }
+  ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: headers.length } };
+  for (const n of content.notes || []) ws.addRow([String(n)]);
+  return wb.xlsx.writeBuffer();
+}
+
+async function buildPptx(content) {
+  const pptx = new PptxGenJS();
+  try {
+    pptx.defineLayout({ name: 'WIDE', width: 13.33, height: 7.5 });
+    pptx.layout = 'WIDE';
+  } catch (e) { /* default layout */ }
+  const titleSlide = pptx.addSlide();
+  titleSlide.addText(String(content.title || 'Presentation'), { x: 0.7, y: 2.6, w: 11.9, h: 1.2, fontSize: 40, bold: true, color: '1D4ED8' });
+  if (content.subtitle) titleSlide.addText(String(content.subtitle), { x: 0.7, y: 3.9, w: 11.9, h: 0.8, fontSize: 20, color: '555555' });
+  for (const sl of content.slides || []) {
+    const slide = pptx.addSlide();
+    slide.addText(String(sl.title || 'Slide'), { x: 0.6, y: 0.4, w: 12.1, h: 0.9, fontSize: 30, bold: true, color: '111827' });
+    const bullets = (sl.bullets || []).map((t) => ({ text: String(t), options: { bullet: true, breakLine: true } }));
+    if (bullets.length) slide.addText(bullets, { x: 0.7, y: 1.5, w: 11.9, h: 5.2, fontSize: 18, valign: 'top', color: '222222' });
+  }
+  return pptx.write({ outputType: 'nodebuffer' });
+}
+
+async function buildZip(content) {
+  const zip = new JSZip();
+  const files = Array.isArray(content.files) ? content.files : [];
+  let count = 0;
+  for (const f of files) {
+    const rel = String((f && f.path) || '').replace(/\\/g, '/').replace(/^\//, '');
+    if (!rel || rel.split('/').includes('..')) continue; // path-traversal guard
+    const body = String((f && f.content) ?? '');
+    zip.file(rel, body);
+    count++;
+  }
+  if (!count) throw new Error('Generated project contained no files.');
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
+async function buildHtml(content) {
+  let html = String(content.html || '').trim();
+  if (!/<html[\s>]/i.test(html)) {
+    html = `<!DOCTYPE html>\n<html><head><meta charset="utf-8"><title>${String(content.title || 'Page').replace(/</g, '&lt;')}</title></head><body>${html}</body></html>`;
+  }
+  return Buffer.from(html, 'utf8');
+}
+
+const GEN_BUILDERS = {
+  document: buildDocx,
+  pdf: buildPdf,
+  spreadsheet: buildXlsx,
+  presentation: buildPptx,
+  zip: buildZip,
+  html: buildHtml,
+};
+
+async function validateGenBuffer(kind, buf) {
+  if (!buf || buf.length < 256) return { ok: false, reason: 'output too small' };
+  if (kind === 'pdf') return { ok: buf.subarray(0, 4).toString() === '%PDF', reason: 'not a valid PDF' };
+  if (kind === 'html') return { ok: /<html[\s>]/i.test(buf.toString('utf8').slice(0, 2000)), reason: 'missing html document' };
+  try {
+    const zip = await JSZip.loadAsync(buf);
+    const names = Object.keys(zip.files);
+    if (kind === 'document') return { ok: !!zip.file('word/document.xml'), reason: 'missing document body' };
+    if (kind === 'spreadsheet') return { ok: names.some((n) => n.startsWith('xl/worksheets/')), reason: 'missing worksheet' };
+    if (kind === 'presentation') return { ok: names.some((n) => n.startsWith('ppt/slides/slide')), reason: 'missing slides' };
+    return { ok: names.length > 0, reason: 'empty archive' };
+  } catch (e) {
+    return { ok: false, reason: 'invalid package container' };
+  }
+}
+
+function artifactView(row) {
+  return {
+    id: row.id,
+    filename: row.filename,
+    type: row.format,
+    format: row.format,
+    mime: row.mime_type,
+    size: Number(row.file_size || 0),
+    validation: row.validation_status,
+    created_at: row.created_at,
+    download_url: `/api/artifacts/${row.id}/download`,
+  };
+}
+
+app.post('/api/generate/:kind', auth, async (req, res) => {
+  const kind = String(req.params.kind || '').toLowerCase();
+  if (!GEN_BUILDERS[kind]) return res.status(404).json({ success: false, error: 'Unknown generation kind.' });
+  if (!requireConfiguredKey(res)) return;
+  if (!checkSpendingGuards(req.user, res)) return;
+  const quota = reserveUsage(req.user, 'chat');
+  if (!quota.ok) {
+    return res.status(429).set('X-Usage-Limit', '1').json({ success: false, error: 'Daily limit reached. Upgrade your plan for more generations.', limit: quota.limit, planLabel: quota.planLabel });
+  }
+  const prompt = String(req.body?.prompt || '').trim().slice(0, 4000);
+  const context = String(req.body?.context || '').slice(0, 6000);
+  if (prompt.length < 3) return res.status(400).json({ success: false, error: 'Describe what file to create.' });
+  const jobId = 'job_' + randomUUID().slice(0, 12);
+  const artId = 'art_' + randomUUID().slice(0, 12);
+  const nowIso = new Date().toISOString();
+  db.prepare('INSERT INTO generation_jobs(id,user_id,kind,status,prompt,created_at) VALUES(?,?,?,?,?,?)')
+    .run(jobId, req.user.id, kind, 'processing', prompt.slice(0, 500), nowIso);
+  const refund = () => {
+    try { db.prepare("UPDATE usage SET count=MAX(0,count-1) WHERE user_id=? AND day=? AND kind='chat'").run(req.user.id, today()); } catch (e) {}
+  };
+  try {
+    const planCap = PLAN_LIMITS[effectivePlan(req.user)].maxOutputTokensPerRequest || 3072;
+    const tokCap = Math.min(kind === 'zip' ? 8192 : 3072, planCap);
+    const genUserMsg = `Request: ${prompt}\n\nConversation context (use established facts; do not invent missing contact details):\n${context || '(none)'}`;
+    let content;
+    try {
+      content = await callChatJson(GEN_SYSTEMS[kind], genUserMsg, tokCap);
+    } catch (e1) {
+      // One retry with a strict-JSON reminder (truncated/fenced replies are common)
+      content = await callChatJson(GEN_SYSTEMS[kind], genUserMsg + '\n\nIMPORTANT: Reply with ONLY one valid JSON object. No markdown fences, no commentary before or after.', tokCap);
+    }
+    const buf = await GEN_BUILDERS[kind](content);
+    const v = await validateGenBuffer(kind, buf);
+    if (!v.ok) throw new Error(`Generated file failed validation (${v.reason}).`);
+    const [ext, mime] = genExtMime(kind);
+    const filename = `${genSlug(content.title || prompt)}.${ext}`;
+    const userDir = path.join(GEN_STORAGE_DIR, String(req.user.id));
+    fs.mkdirSync(userDir, { recursive: true });
+    const storagePath = path.join(userDir, `${artId}_${filename}`);
+    fs.writeFileSync(storagePath, buf);
+    db.prepare('INSERT INTO artifacts(id,user_id,job_id,filename,format,mime_type,storage_path,file_size,validation_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
+      .run(artId, req.user.id, jobId, filename, ext, mime, storagePath, buf.length, 'passed', nowIso);
+    db.prepare('UPDATE generation_jobs SET status=?, completed_at=? WHERE id=?').run('completed', new Date().toISOString(), jobId);
+    res.json({
+      success: true,
+      job_id: jobId,
+      status: 'completed',
+      message: 'Your file is ready.',
+      artifacts: [{ id: artId, filename, type: kind, format: ext, mime, size: buf.length, validation: 'passed', download_url: `/api/artifacts/${artId}/download` }],
+    });
+  } catch (e) {
+    refund();
+    try { db.prepare('UPDATE generation_jobs SET status=?, error_message=? WHERE id=?').run('failed', String(e.message || 'generation failed').slice(0, 300), jobId); } catch (_) {}
+    res.status(502).json({ success: false, job_id: jobId, status: 'failed', error: String(e.message || 'File generation failed.') });
+  }
+});
+
+app.get('/api/artifacts', auth, (req, res) => {
+  const rows = db.prepare('SELECT * FROM artifacts WHERE user_id=? ORDER BY created_at DESC LIMIT 50').all(req.user.id);
+  res.json({ artifacts: rows.map(artifactView) });
+});
+
+app.get('/api/artifacts/:id/download', auth, (req, res) => {
+  const row = db.prepare('SELECT * FROM artifacts WHERE id=?').get(String(req.params.id || ''));
+  if (!row || row.user_id !== req.user.id) return res.status(404).json({ error: 'File not found.' });
+  if (!fs.existsSync(row.storage_path)) return res.status(404).json({ error: 'File data is no longer available.' });
+  res.download(row.storage_path, row.filename);
+});
+
+app.delete('/api/artifacts/:id', auth, (req, res) => {
+  const row = db.prepare('SELECT * FROM artifacts WHERE id=?').get(String(req.params.id || ''));
+  if (!row || row.user_id !== req.user.id) return res.status(404).json({ error: 'File not found.' });
+  try { fs.unlinkSync(row.storage_path); } catch (e) {}
+  db.prepare('DELETE FROM artifacts WHERE id=?').run(row.id);
+  res.json({ ok: true });
 });
 
 app.post('/api/auth/register', async (req, res) => {

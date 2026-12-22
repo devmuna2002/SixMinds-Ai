@@ -345,6 +345,23 @@ check('photo-vs-flier', 'flier mentioning a photo is still styled',
 check('photo-vs-flier', 'movie poster request is still styled as design',
   styled('Design a movie poster for kids playing soccer').includes('Photoshop-style'));
 
+// ---------- Universal creation routing (file generation intents) ----------
+const fileCases = [
+  ['Create a Word CV for a software developer', 'document'],
+  ['Create a PDF report on solar energy', 'pdf'],
+  ['Create an Excel budget spreadsheet', 'spreadsheet'],
+  ['Make a PowerPoint presentation on marketing', 'presentation'],
+  ['Package this project into a ZIP', 'zip'],
+];
+for (const [text, kind] of fileCases) {
+  const r = autoConfigureRequest(text, [], null, 'chat');
+  check('file-generation', `"${text.slice(0, 38)}" -> file_generate/${kind}`, r.action === 'file_generate' && r.kind === kind);
+}
+check('file-generation', 'plain essay request stays chat creation (no file)',
+  autoConfigureRequest('write an essay about climate change', [], null, 'chat').action === 'chat');
+check('file-generation', 'soccer picture unaffected by creation routing',
+  autoConfigureRequest('generate a picture of kids playing soccer', [], null, 'chat').action === 'image_generate');
+
 // ---------- Report (quality scoring over deterministic engines) ----------
 console.log('\n===== LIX INTELLIGENCE EVALUATION =====');
 let scoreSum = 0;

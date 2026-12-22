@@ -1062,6 +1062,16 @@ function AppShell() {
         return;
       }
 
+      if (route.action === 'file_generate') {
+        setBusyFor(convId, `Creating your ${route.kind} file…`);
+        const ctxMsgs = (historyForRoute || []).slice(-8)
+          .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${String(m.text || m.prompt || '').slice(0, 400)}`)
+          .join('\n');
+        const art = await Ai.generateFile(route.kind, { prompt: route.prompt, context: ctxMsgs }, signal);
+        pushAssistant({ kind: 'file', text: art.message || 'Your file is ready.', artifacts: [art] });
+        return;
+      }
+
       setBusyFor(convId, effMode === 'think' ? 'LIX Think…' : 'Thinking…');
       const conv = convForRoute;
       // Keep a useful memory of the full active conversation. Older messages are
@@ -1999,6 +2009,25 @@ function AppShell() {
   const tileSize = Math.max(82, Math.min(128, (winW - 72) * 0.37));
   const bigImgH = Math.max(195, Math.min(310, winW * 0.72));
 
+  const artifactIconName = (fmt) => {
+    switch (String(fmt || '').toLowerCase()) {
+      case 'pdf': return 'document-outline';
+      case 'xlsx': return 'grid-outline';
+      case 'pptx': return 'easel-outline';
+      case 'zip': return 'archive-outline';
+      case 'html': return 'globe-outline';
+      default: return 'document-text-outline';
+    }
+  };
+  const downloadArtifactFile = async (art) => {
+    try {
+      const localUri = await Ai.downloadArtifact(art.id, art.filename);
+      await Share.share({ url: localUri, message: art.filename });
+    } catch (e) {
+      Alert.alert('Download failed', e && e.message ? e.message : 'Please try again.');
+    }
+  };
+
   const renderImageTool = (m) => {
     const first = m.images[0] || {};
     const toolName = m.prompt && /\b(edit|change|replace|remove|retouch|modify|update|swap|erase|fix|enhance|restyle|adjust|transform)\b/i.test(m.prompt) ? 'edit_image' : 'generate_image';
@@ -2229,6 +2258,39 @@ function AppShell() {
           );
         })() : (
           <>
+            {!!m.artifacts && m.artifacts.length ? m.artifacts.map((art) => (
+              <View
+                key={art.id}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 12,
+                  backgroundColor: isLightTheme ? '#ffffff' : '#17171a',
+                  borderRadius: 18,
+                  padding: 14,
+                  marginBottom: 12,
+                  maxWidth: 440,
+                }}
+              >
+                <View style={{ width: 44, height: 44, borderRadius: 12, backgroundColor: isLightTheme ? '#e8f0ff' : '#1d2b53', alignItems: 'center', justifyContent: 'center' }}>
+                  <Ionicons name={artifactIconName(art.format)} size={22} color="#60a5fa" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text numberOfLines={1} style={{ fontSize: 14.5, fontWeight: '700', color: uiTheme.text }}>{art.filename}</Text>
+                  <Text style={{ fontSize: 12, color: uiTheme.sub, marginTop: 2 }}>
+                    {`${String(art.format || 'file').toUpperCase()} · ${fmtBytes(art.size || 0)}${art.validation === 'passed' ? ' · Validated' : ''}`}
+                  </Text>
+                </View>
+                <Pressable
+                  onPress={() => downloadArtifactFile(art)}
+                  hitSlop={8}
+                  style={{ flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: '#f4f4f5', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 8 }}
+                >
+                  <Ionicons name="download-outline" size={16} color="#0b0b0c" />
+                  <Text style={{ fontSize: 13, fontWeight: '700', color: '#0b0b0c' }}>Download</Text>
+                </Pressable>
+              </View>
+            )) : null}
             {!!m.images && m.images.length > 0 && renderImageTool(m)}
             {(m.text || m.streaming) && (
               <StreamRichMessage
@@ -5302,6 +5364,23 @@ function AppShell() {
                   <Text style={[styles.plusListTitle, { flex: 1 }]}>Flier · A6 Print Size</Text>
                   <Ionicons name="chevron-forward" size={17} color="#71717a" />
                 </Pressable>
+                {[
+                  { icon: 'document-text-outline', color: '#93c5fd', label: 'Create document (DOCX)', starter: 'Create a Word document: ' },
+                  { icon: 'document-outline', color: '#f87171', label: 'Create PDF', starter: 'Create a PDF report: ' },
+                  { icon: 'grid-outline', color: '#4ade80', label: 'Create spreadsheet (Excel)', starter: 'Create an Excel spreadsheet: ' },
+                  { icon: 'easel-outline', color: '#fbbf24', label: 'Create presentation', starter: 'Create a PowerPoint presentation: ' },
+                  { icon: 'archive-outline', color: '#a78bfa', label: 'Create ZIP project', starter: 'Create a project ZIP: ' },
+                ].map((row) => (
+                  <Pressable
+                    key={row.label}
+                    onPress={() => { setModeMenuOpen(false); setMode('chat'); setInput(row.starter); setTimeout(() => focusComposer(), 180); }}
+                    style={styles.plusListRow}
+                  >
+                    <Ionicons name={row.icon} size={21} color={row.color} />
+                    <Text style={[styles.plusListTitle, { flex: 1 }]}>{row.label}</Text>
+                    <Ionicons name="chevron-forward" size={17} color="#71717a" />
+                  </Pressable>
+                ))}
                 <Pressable
                   onPress={() => { setModeMenuOpen(false); setCustomizeTab('discover'); setView('customize'); }}
                   style={styles.plusListRow}

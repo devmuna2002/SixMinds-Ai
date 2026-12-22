@@ -718,6 +718,9 @@ export function classifyIntent(text, history, attachment, currentMode) {
   if (/\b(calculate|solve|equation|integral|derivative|probability|percentage|profit margin|interest rate)\b/i.test(t) || /\d+\s*[-+*/x×]\s*\d+/.test(t)) {
     return { intent: 'mathematics', subtype: 'calculation', decision: 'EXECUTE', specialist: 'analyst', subject: t, missingOptional };
   }
+  if (/\b(create|make|generate|build)\b[^.\n]{0,40}\b(excel|spreadsheet|xlsx|csv)\b/i.test(t) && !/\b(analyse|analyze)\b/i.test(t)) {
+    return { intent: 'creation', subtype: 'spreadsheet', decision: 'EXECUTE', specialist: 'analyst', subject: t, missingOptional };
+  }
   if (/\b(spreadsheet|dataset|data set|csv|xlsx|analyse the data|analyze the data|statistics|sales data|chart data)\b/i.test(t)) {
     return { intent: 'data_analysis', subtype: 'data', decision: 'EXECUTE', specialist: 'analyst', subject: t, missingOptional };
   }
@@ -726,6 +729,18 @@ export function classifyIntent(text, history, attachment, currentMode) {
   }
   if (/\b(book|schedule|reserve)\b[^.\n]{0,40}\b(flight|ticket|meeting|appointment|table|room|slot)\b/i.test(t)) {
     return { intent: 'task', subtype: 'booking', decision: 'ASK', specialist: null, subject: t, missingEssential: ['details'], missingOptional };
+  }
+  if (/\b(zip|archive)\b[^.\n]{0,40}\b(project|files?|folder|package|everything|all|build|create|make)\b/i.test(t) || /\b(package|bundle)\b[^.\n]{0,30}\b(zip|project|files?)\b/i.test(t)) {
+    return { intent: 'creation', subtype: 'zip', decision: 'EXECUTE', specialist: 'developer', subject: t, missingOptional };
+  }
+  if (/\b(powerpoint|pptx|slides?|presentation|deck)\b/i.test(t) && /\b(create|make|generate|build|prepare)\b/i.test(t)) {
+    return { intent: 'creation', subtype: 'presentation', decision: 'EXECUTE', specialist: 'writer', subject: t, missingOptional };
+  }
+  if (/\b(pdf)\b/i.test(t) && /\b(create|make|generate|convert|export|build)\b/i.test(t)) {
+    return { intent: 'creation', subtype: 'pdf', decision: 'EXECUTE', specialist: 'writer', subject: t, missingOptional };
+  }
+  if (/\b(word|docx|document|cv|resume)\b/i.test(t) && /\b(create|make|generate|build|write|draft)\b/i.test(t)) {
+    return { intent: 'creation', subtype: 'document', decision: 'EXECUTE', specialist: 'writer', subject: t, missingOptional };
   }
   if (/\b(write|draft|create|generate|build|make|prepare|send)\b[^.\n]{0,40}\b(essay|email|letter|plan|proposal|report|website|app|invoice|cv|resume|story|article|business plan)\b/i.test(t)) {
     return { intent: 'creation', subtype: 'deliverable', decision: 'EXECUTE', specialist: 'writer', subject: t, missingOptional };
@@ -1300,6 +1315,20 @@ export function autoConfigureRequest(text, history, attachment, currentMode) {
     };
   }
 
+  // 4d. FILE GENERATION intents (document/PDF/spreadsheet/presentation/ZIP):
+  // produce a real downloadable artifact via the generation engines.
+  if (intentInfo.intent === 'creation' && ['document', 'pdf', 'spreadsheet', 'presentation', 'zip'].includes(intentInfo.subtype)) {
+    return {
+      action: 'file_generate',
+      kind: intentInfo.subtype,
+      prompt: raw,
+      format,
+      askBeforeGenerating: false,
+      reason: 'file_generation',
+      intent: intentInfo,
+    };
+  }
+
   // 5. Ambiguous visual prompt (like "Visualize what 2027 will look like"): ask briefly before burning image credits!
   if (AMBIGUOUS_VISUAL_RE.test(raw)) {
     return {
@@ -1837,6 +1866,50 @@ export async function editImage(prompt, dataUri, signal) {
 export async function fileToDataUri(uri) {
   const b64 = await FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 });
   return `data:${imageMimeForUri(uri)};base64,` + b64;
+}
+
+// Universal file generation: asks the backend generation engine to build a
+// real validated artifact (DOCX/PDF/XLSX/PPTX/ZIP) and returns its metadata.
+export async function generateFile(kind, payload, signal) {
+  const deadline = makeDeadline(signal, 180000, 'file generation');
+  try {
+    const r = await request(state.base + `/api/generate/${encodeURIComponent(kind)}`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload || {}),
+      signal: deadline.signal,
+    });
+    if (isUsageLimitRes(r)) { const e = new Error('Daily limit reached for today. Upgrade for more generations.'); e.usageLimit = true; throw e; }
+    if (isAuthRequiredRes(r)) { const e = new Error('Your session expired — sign in again to keep generating.'); e.authExpired = true; throw e; }
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.success || !d.artifacts || !d.artifacts.length) {
+      throw new Error(d.error || `File generation returned HTTP ${r.status}.`);
+    }
+    return { ...d.artifacts[0], message: d.message, job_id: d.job_id };
+  } finally {
+    deadline.dispose();
+  }
+}
+
+// Download a generated artifact to a local file (authenticated, owner-scoped
+// on the server) so it can be opened/shared from the device.
+export async function downloadArtifact(artifactId, filename) {
+  const url = `${state.base}/api/artifacts/${encodeURIComponent(artifactId)}/download`;
+  const headers = authHeaders();
+  const safeName = String(filename || 'sixminds-file').replace(/[^\w.\-]+/g, '_');
+  if (Platform.OS === 'web') {
+    const r = await request(url, { headers });
+    if (!r.ok) throw new Error('Download failed (HTTP ' + r.status + ').');
+    const blob = await r.blob();
+    return URL.createObjectURL(blob);
+  }
+  const dir = FileSystem.cacheDirectory + 'sixminds-artifacts/';
+  try { await FileSystem.makeDirectoryAsync(dir, { intermediates: true }); } catch (e) {}
+  const dest = dir + safeName;
+  const task = FileSystem.createDownloadResumable(url, dest, { headers });
+  const result = await task.downloadAsync();
+  if (!result || result.status >= 400) throw new Error('Download failed. Please try again.');
+  return result.uri || dest;
 }
 
 export { isUsageLimitRes, isAuthRequiredRes };
