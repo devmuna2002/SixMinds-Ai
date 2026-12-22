@@ -23,7 +23,7 @@ import {
 } from 'react-native';
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
-import { Ionicons } from '@expo/vector-icons';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -4842,7 +4842,7 @@ function AppShell() {
                   </View>
                   <View style={{ flex: 1 }}>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      {nb.pinned && <Ionicons name="pin" size={14} color="#60a5fa" />}
+                      {nb.pinned && <MaterialCommunityIcons name="pin" size={15} color="#60a5fa" />}
                       <Text style={styles.nbListTitle} numberOfLines={1}>{nb.title}</Text>
                     </View>
                     <Text style={styles.nbListSub}>{`${(nb.sources || []).length} sources · ${tpl.title}`}</Text>
@@ -5569,7 +5569,9 @@ function AppShell() {
                   delayLongPress={320}
                   style={styles.refNavRow}
                 >
-                  <Ionicons name={nb.pinned ? 'pin' : 'journal-outline'} size={22} color={nb.pinned ? '#60a5fa' : '#e4e4e7'} style={{ width: 40 }} />
+                  {nb.pinned
+                    ? <MaterialCommunityIcons name="pin" size={22} color="#60a5fa" style={{ width: 40 }} />
+                    : <Ionicons name="journal-outline" size={22} color="#e4e4e7" style={{ width: 40 }} />}
                   <Text style={styles.refNavLabel} numberOfLines={1}>{nb.title}</Text>
                 </Pressable>
               ))}
@@ -5604,7 +5606,7 @@ function AppShell() {
                     <Text style={[styles.refConvTitle, { flex: 1 }, isActive && { color: '#ffffff' }]} numberOfLines={1}>
                       {c.title || 'New chat'}
                     </Text>
-                    {!!c.pinned && <Ionicons name="pin" size={15} color="#60a5fa" />}
+                    {!!c.pinned && <MaterialCommunityIcons name="pin" size={15} color="#60a5fa" />}
                     {isBusy ? (
                       <ActivityIndicator size="small" color="#ffffff" />
                     ) : null}
