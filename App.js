@@ -629,13 +629,27 @@ function AppShell() {
       .catch(() => {});
     return () => { alive = false; };
   }, [view, eduSel.country, eduSel.grade, eduSel.subject]);
-  // Slide from the left edge to open the side panel (drawer).
+  // Slide from the left edge to open the side panel (drawer). Capture-phase
+  // responder on the screen ROOT so horizontal edge swipes win over inner
+  // ScrollViews (the old thin strip lost responder negotiation to them).
   const edgeSwipePan = useRef(
     PanResponder.create({
-      onMoveShouldSetPanResponder: (_evt, g) =>
-        g.moveX < 42 && g.dx > 10 && Math.abs(g.dx) > Math.abs(g.dy) * 1.4,
+      onMoveShouldSetPanResponderCapture: (_evt, g) =>
+        g.moveX < 36 && g.dx > 8 && Math.abs(g.dx) > Math.abs(g.dy) * 1.3,
+      onPanResponderMove: () => true,
       onPanResponderRelease: (_evt, g) => {
         if (g.dx > 42) setDrawerOpen(true);
+      },
+    })
+  ).current;
+  // Slide right-to-left inside the drawer to close it.
+  const drawerClosePan = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponderCapture: (_evt, g) =>
+        g.dx < -8 && Math.abs(g.dx) > Math.abs(g.dy) * 1.3,
+      onPanResponderMove: () => true,
+      onPanResponderRelease: (_evt, g) => {
+        if (g.dx < -45) setDrawerOpen(false);
       },
     })
   ).current;
@@ -2220,7 +2234,7 @@ function AppShell() {
       { icon: 'pencil-outline', label: 'Draft a post about something I care about', onPress: () => { setMode('chat'); setInput('Draft a post about '); inputRef.current && inputRef.current.focus(); } },
     ];
     return (
-      <View style={styles.homeRoot}>
+      <View {...edgeSwipePan.panHandlers} style={styles.homeRoot}>
         <LinearGradient
           colors={bgGradient}
           locations={[0, 0.54, 0.72, 0.9, 1]}
@@ -2259,7 +2273,7 @@ function AppShell() {
               </View>
             </ScrollView>
 
-            <View {...edgeSwipePan.panHandlers} style={styles.edgeSwipeStrip} />
+            
 
             <View style={styles.homeFooter}>
               <View style={styles.chatTaskToggle}>
@@ -2776,7 +2790,7 @@ function AppShell() {
   };
 
   const renderChat = () => (
-    <SafeAreaView style={[styles.screen, { backgroundColor: uiTheme.bg }]} edges={['top', 'left', 'right', 'bottom']}>
+    <SafeAreaView {...edgeSwipePan.panHandlers} style={[styles.screen, { backgroundColor: uiTheme.bg }]} edges={['top', 'left', 'right', 'bottom']}>
       <LinearGradient colors={bgGradient} locations={[0, 0.54, 0.72, 0.9, 1]} style={StyleSheet.absoluteFill} pointerEvents="none" />
       {busy && (mode === 'image' || /generate_image|editing image|generating.*image|creating.*(png|jpg|image)|artwork|illustration|photo/i.test(busyLabel)) ? (
         <GenerationOverlay
@@ -2815,7 +2829,7 @@ function AppShell() {
           </View>
         </ScrollView>
 
-        <View {...edgeSwipePan.panHandlers} style={styles.edgeSwipeStrip} />
+        
 
         <View style={styles.chatComposerWrap}>
           <View style={styles.chatColumn}>
@@ -5473,7 +5487,7 @@ function AppShell() {
         onRequestClose={() => { setDrawerSearchOpen(false); setDrawerOpen(false); }}
       >
         <View style={styles.refDrawerRoot}>
-        <SafeAreaView style={styles.refDrawerRoot} edges={['top', 'left', 'right', 'bottom']}>
+        <SafeAreaView {...drawerClosePan.panHandlers} style={styles.refDrawerRoot} edges={['top', 'left', 'right', 'bottom']}>
           <View style={styles.refDrawerHeader}>
             <Text style={styles.refDrawerBrand}>SixMinds</Text>
             <View style={{ flex: 1 }} />
