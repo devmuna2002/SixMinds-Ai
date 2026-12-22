@@ -1289,6 +1289,9 @@ app.get('/api/artifacts/:id/download', auth, (req, res) => {
   const row = db.prepare('SELECT * FROM artifacts WHERE id=?').get(String(req.params.id || ''));
   if (!row || row.user_id !== req.user.id) return res.status(404).json({ error: 'File not found.' });
   if (!fs.existsSync(row.storage_path)) return res.status(404).json({ error: 'File data is no longer available.' });
+  if (String(req.query.inline || '') === '1') {
+    return res.sendFile(row.storage_path, { headers: { 'Content-Disposition': `inline; filename="${row.filename}"` } });
+  }
   res.download(row.storage_path, row.filename);
 });
 

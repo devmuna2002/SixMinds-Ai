@@ -713,7 +713,7 @@ export function classifyIntent(text, history, attachment, currentMode) {
   if (/\b(explain|show|illustrate)\b[^.\n]{0,30}\bvisually\b/i.test(t) || /\bvisual explanation\b/i.test(t) || /\b(show me how)\b/i.test(t)) {
     return { intent: 'creation', subtype: 'diagram', decision: 'EXECUTE', specialist: 'designer', subject: t, missingOptional };
   }
-  if (/\b(chart|graph|histogram|plot)\b/i.test(t) && /\b(create|make|generate|show|build|draw|plot)\b/i.test(t)) {
+  if (/\b(chart|graph|histogram|plot)\b/i.test(t) && /\b(create|make|generate|show|build|draw|plot|change|switch|turn)\b/i.test(t)) {
     return { intent: 'creation', subtype: 'chart', decision: 'EXECUTE', specialist: 'analyst', subject: t, missingOptional };
   }
   if (/\b(trending|latest|current(ly)?|today|tonight|this week|news|weather|rankings?|charts?|top\s+songs?|prices?\s+(?:now|today)|deep[- ]search|search|research|look\s?up|find information|information about|all about|everything about)\b/i.test(t)) {
@@ -746,9 +746,9 @@ export function classifyIntent(text, history, attachment, currentMode) {
   // Follow-up format requests referring to earlier content ("I want a pdf",
   // "turn this into Word", "give me that as an Excel file") -> generate the
   // file from the prior assistant content passed as context.
-  const hasPriorContent = Array.isArray(history) && history.some((m) => m && m.role === 'assistant' && String(m.text || m.prompt || '').length > 80);
+  const hasPriorContent = Array.isArray(history) && history.some((m) => m && m.role === 'assistant' && (String(m.text || m.prompt || '').length > 80 || (m.artifacts && m.artifacts.length) || (m.images && m.images.length)));
   const fmtWord = (t.match(/\b(pdf|docx|word|xlsx|excel|pptx|powerpoint|zip)\b/i) || [])[1];
-  if (hasPriorContent && fmtWord && /\b(want|need|give|convert|turn|export|make it|into|as a|as an|download)\b/i.test(t)) {
+  if (hasPriorContent && fmtWord && /\b(want|need|give|convert|turn|export|make|into|as a|as an|download)\b/i.test(t)) {
     const fmtMap = { pdf: 'pdf', docx: 'document', word: 'document', xlsx: 'spreadsheet', excel: 'spreadsheet', pptx: 'presentation', powerpoint: 'presentation', zip: 'zip' };
     const subtype = fmtMap[fmtWord.toLowerCase()];
     return { intent: 'creation', subtype, decision: 'EXECUTE', specialist: subtype === 'zip' ? 'developer' : subtype === 'spreadsheet' ? 'analyst' : 'writer', subject: t, missingOptional };
@@ -1343,7 +1343,7 @@ export function autoConfigureRequest(text, history, attachment, currentMode) {
   if (intentInfo.intent === 'creation' && ['document', 'pdf', 'spreadsheet', 'presentation', 'zip', 'diagram', 'chart'].includes(intentInfo.subtype)) {
     const fileStop = new Set('i create make generate build want need give turn convert export pdf docx word document excel spreadsheet xlsx powerpoint pptx presentation slides slide deck zip project file files report a an the me my please about of for on it this that into as cv resume'.split(' '));
     const substantive = (raw.toLowerCase().match(/[a-z0-9]+/g) || []).filter((w) => !fileStop.has(w));
-    const hasPrior = Array.isArray(history) && history.some((m) => m && m.role === 'assistant' && String(m.text || m.prompt || '').length > 80);
+    const hasPrior = Array.isArray(history) && history.some((m) => m && m.role === 'assistant' && (String(m.text || m.prompt || '').length > 80 || (m.artifacts && m.artifacts.length) || (m.images && m.images.length)));
     if (!substantive.length && !hasPrior) {
       return {
         action: 'chat',

@@ -30,6 +30,8 @@ import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
 import * as Speech from 'expo-speech';
+import * as Sharing from 'expo-sharing';
+import { WebView } from 'react-native-webview';
 import * as FileSystem from 'expo-file-system';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Ai from './src/ai';
@@ -278,6 +280,28 @@ function SkeletonImage({ imageHeight = 280, format = 'PNG', light = false, aspec
 }
 
 // Smooth Claude-style spring pop-in wrapper for borderless status & limit cards.
+// Official-style file-type brand badge (Word/PDF/Excel/PowerPoint/ZIP…)
+const FILE_BRANDS = {
+  docx: { bg: '#2b579a', label: 'W', fontSize: 21, name: 'Microsoft Word' },
+  doc: { bg: '#2b579a', label: 'W', fontSize: 21, name: 'Microsoft Word' },
+  pdf: { bg: '#e81123', label: 'PDF', fontSize: 12, name: 'PDF document' },
+  xlsx: { bg: '#217346', label: 'X', fontSize: 21, name: 'Microsoft Excel' },
+  xls: { bg: '#217346', label: 'X', fontSize: 21, name: 'Microsoft Excel' },
+  pptx: { bg: '#d24726', label: 'P', fontSize: 21, name: 'Microsoft PowerPoint' },
+  zip: { bg: '#404040', label: 'ZIP', fontSize: 12, name: 'ZIP archive' },
+  svg: { bg: '#7c3aed', label: 'S', fontSize: 20, name: 'SVG graphic' },
+  html: { bg: '#e44d26', label: '</>', fontSize: 15, name: 'Web page' },
+};
+function FileBadge({ format, size = 48 }) {
+  const b = FILE_BRANDS[String(format || '').toLowerCase()] || { bg: '#3f3f46', label: '?', fontSize: 18, name: 'File' };
+  return (
+    <View style={{ width: size, height: size, borderRadius: 12, backgroundColor: b.bg, alignItems: 'center', justifyContent: 'center' }}>
+      <Text style={{ color: '#ffffff', fontWeight: '800', fontSize: b.fontSize || 20 }}>{b.label}</Text>
+    </View>
+  );
+}
+const fileBrandName = (fmt) => (FILE_BRANDS[String(fmt || '').toLowerCase()] || {}).name || 'File';
+
 // Full-screen generation takeover (reference design): dark-to-blue
 // gradient, dotted-orbit loader, big headline, live percentage + subject.
 function GenerationOverlay({ colors, format = 'JPG', subject = '', onStop }) {
@@ -470,6 +494,11 @@ function AppShell() {
   }, []);
   const viewRef = useRef(view);
   viewRef.current = view;
+  const [downloadingArtId, setDownloadingArtId] = useState(null);
+  const [previewArt, setPreviewArt] = useState(null);
+  const [previewExtract, setPreviewExtract] = useState(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewWebFailed, setPreviewWebFailed] = useState(false);
   // Slide from the left edge to open the side panel (drawer).
   const edgeSwipePan = useRef(
     PanResponder.create({
@@ -1186,6 +1215,25 @@ function AppShell() {
             ? `WEB RESEARCH FETCHED LIVE for this turn (web search + deep fetch of trusted sources):\n${liveText}\n\nUse ONLY these fetched facts for claims about companies, prices, people, organisations or current events. Cite the source URLs you actually use. Prefer the sources marked [trusted source] and info from fetched pages over snippets. If the fetched material does not answer the question, say so plainly instead of guessing — never invent details, fees, dates or statistics that are not above.`
             : `WEBSITE CONTENT FETCHED LIVE for this turn from ${liveUrls.join(', ')}:\n${liveText}\n\nUse only these fetched facts for any names, dates, prices, contact details or claims about this website or organisation. Do not invent details that are not above, and mention the source URL when you use the information.`,
         });
+      }
+      // Questions about a previously generated file ("summarise this PDF",
+      // "explain this project"): extract that artifact's text and inject it
+      // so the answer is grounded in the actual file.
+      if (!liveText) {
+        try {
+          const lastArtMsg = [...(historyForRoute || [])].reverse().find((m) => m && m.artifacts && m.artifacts.length);
+          if (lastArtMsg && /\b(summarise|summarize|explain|review|what does|about this|content of)\b/i.test(text)) {
+            const art0 = lastArtMsg.artifacts[0];
+            const localUri = await Ai.downloadArtifact(art0.id, art0.filename);
+            const extracted = await Ai.extractFileContent({ uri: localUri, name: art0.filename }, signal);
+            if (extracted && extracted.text) {
+              history.splice(olderTranscript ? 1 : 0, 0, {
+                role: 'system',
+                content: `GENERATED FILE "${art0.filename}" EXTRACTED TEXT:\n${String(extracted.text).slice(0, 12000)}\n\nAnswer questions about this file from this extracted text.`,
+              });
+            }
+          }
+        } catch (e) {}
       }
       const streamingId = uid();
       pushMessages(convId, [{ id: streamingId, role: 'assistant', kind: 'chat', text: '', ts: Date.now(), streaming: true }]);
@@ -2087,12 +2135,91 @@ function AppShell() {
     }
   };
   const downloadArtifactFile = async (art) => {
+    if (!art || downloadingArtId) return;
+    setDownloadingArtId(art.id);
     try {
       const localUri = await Ai.downloadArtifact(art.id, art.filename);
-      await Share.share({ url: localUri, message: art.filename });
+      let shared = false;
+      try {
+        if (await Sharing.isAvailableAsync()) {
+          await Sharing.shareAsync(localUri, { mimeType: art.mime || undefined, dialogTitle: art.filename, UTI: art.mime || undefined });
+          shared = true;
+        }
+      } catch (e) { /* fall through to RN Share */ }
+      if (!shared) await Share.share({ url: localUri, message: art.filename });
     } catch (e) {
       Alert.alert('Download failed', e && e.message ? e.message : 'Please try again.');
+    } finally {
+      setDownloadingArtId(null);
     }
+  };
+  const loadTextPreview = async (art) => {
+    setPreviewLoading(true);
+    try {
+      const localUri = await Ai.downloadArtifact(art.id, art.filename);
+      const extracted = await Ai.extractFileContent({ uri: localUri, name: art.filename });
+      setPreviewExtract(extracted);
+    } catch (e) {
+      Alert.alert('Preview unavailable', e && e.message ? e.message : 'Could not load a preview for this file.');
+    }
+    setPreviewLoading(false);
+  };
+  const openArtifactPreview = async (art) => {
+    setPreviewArt(art);
+    setPreviewExtract(null);
+    setPreviewWebFailed(false);
+    const fmt = String(art.format || '').toLowerCase();
+    if (['pdf', 'html', 'svg'].includes(fmt)) {
+      setPreviewLoading(false);
+      return;
+    }
+    await loadTextPreview(art);
+  };
+  const ARTIFACT_NOTES = {
+    document: 'Tip: ask me to change the wording, add a section, or export this as a PDF.',
+    pdf: 'Tip: ask for a Word version too if you need to edit the text.',
+    spreadsheet: 'Tip: ask me to add totals, a chart, or a monthly summary.',
+    presentation: 'Tip: ask me to shorten it, add speaker notes, or export it as PDF.',
+    zip: 'Tip: ask me to explain the project structure or add another file.',
+    diagram: 'Tip: ask me to change a label, add a step, or put this into a Word report.',
+    chart: 'Tip: ask me to switch chart type (bar/line/pie) or add the data table.',
+    html: 'Tip: ask me to change colours, add a section, or make it mobile-friendly.',
+  };
+  const ARTIFACT_SUGGESTIONS = {
+    document: [
+      { label: 'Export as PDF', prompt: 'Export this as a PDF' },
+      { label: 'Create presentation from this', prompt: 'Create a PowerPoint presentation from this document' },
+      { label: 'Summarise this document', prompt: 'Summarise this document in a few bullet points' },
+    ],
+    pdf: [
+      { label: 'Also make Word version', prompt: 'Also create a Word document version of this' },
+      { label: 'Summarise this PDF', prompt: 'Summarise this PDF in a few bullet points' },
+    ],
+    spreadsheet: [
+      { label: 'Create chart from this data', prompt: 'Create a chart from this spreadsheet data' },
+      { label: 'Make presentation from this', prompt: 'Create a PowerPoint presentation from this spreadsheet' },
+      { label: 'Add totals & summary', prompt: 'Create totals and a short summary analysis in this spreadsheet' },
+    ],
+    presentation: [
+      { label: 'Export as PDF', prompt: 'Export this presentation as a PDF' },
+      { label: 'Add speaker notes doc', prompt: 'Create a Word document with speaker notes for this presentation' },
+    ],
+    zip: [
+      { label: 'Explain this project', prompt: 'Explain the structure and contents of this project ZIP' },
+      { label: 'Create a user guide', prompt: 'Create a Word user guide for this project' },
+    ],
+    diagram: [
+      { label: 'Put in Word report', prompt: 'Create a Word report that includes this diagram' },
+      { label: 'Explain this diagram', prompt: 'Explain this diagram step by step' },
+    ],
+    chart: [
+      { label: 'Switch to pie chart', prompt: 'Change this chart to a pie chart' },
+      { label: 'Put chart in a report', prompt: 'Create a Word report including this chart and its insights' },
+    ],
+    html: [
+      { label: 'Make it mobile-friendly', prompt: 'Make this website mobile-friendly and responsive' },
+      { label: 'Export as PDF', prompt: 'Export this web page content as a PDF' },
+    ],
   };
 
   const renderImageTool = (m) => {
@@ -2326,36 +2453,85 @@ function AppShell() {
         })() : (
           <>
             {!!m.artifacts && m.artifacts.length ? m.artifacts.map((art) => (
-              <View
-                key={art.id}
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 12,
-                  backgroundColor: isLightTheme ? '#ffffff' : '#17171a',
-                  borderRadius: 18,
-                  padding: 14,
-                  marginBottom: 12,
-                  maxWidth: 440,
-                }}
-              >
-                <View style={{ width: 44, height: 44, borderRadius: 12, backgroundColor: isLightTheme ? '#e8f0ff' : '#1d2b53', alignItems: 'center', justifyContent: 'center' }}>
-                  <Ionicons name={artifactIconName(art.format)} size={22} color="#60a5fa" />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text numberOfLines={1} style={{ fontSize: 14.5, fontWeight: '700', color: uiTheme.text }}>{art.filename}</Text>
-                  <Text style={{ fontSize: 12, color: uiTheme.sub, marginTop: 2 }}>
-                    {`${String(art.format || 'file').toUpperCase()} · ${fmtBytes(art.size || 0)}${art.validation === 'passed' ? ' · Validated' : ''}`}
-                  </Text>
-                </View>
-                <Pressable
-                  onPress={() => downloadArtifactFile(art)}
-                  hitSlop={8}
-                  style={{ flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: '#f4f4f5', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 8 }}
+              <View key={art.id} style={{ gap: 10, marginBottom: 12, maxWidth: 460 }}>
+                <View
+                  style={{
+                    backgroundColor: isLightTheme ? '#ffffff' : '#17171a',
+                    borderRadius: 20,
+                    padding: 16,
+                    gap: 14,
+                  }}
                 >
-                  <Ionicons name="download-outline" size={16} color="#0b0b0c" />
-                  <Text style={{ fontSize: 13, fontWeight: '700', color: '#0b0b0c' }}>Download</Text>
-                </Pressable>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                    <FileBadge format={art.format} size={50} />
+                    <View style={{ flex: 1 }}>
+                      <Text numberOfLines={1} style={{ fontSize: 15, fontWeight: '700', color: uiTheme.text }}>{art.filename}</Text>
+                      <Text style={{ fontSize: 12, color: uiTheme.sub, marginTop: 2 }}>
+                        {`${fileBrandName(art.format)} · ${fmtBytes(art.size || 0)}${art.validation === 'passed' ? ' · Validated' : ''}`}
+                      </Text>
+                    </View>
+                    <Pressable
+                      onPress={() => openArtifactPreview(art)}
+                      hitSlop={8}
+                      accessibilityLabel="Preview file"
+                      style={{ width: 42, height: 42, borderRadius: 21, backgroundColor: isLightTheme ? '#eef2ff' : '#1d2b53', alignItems: 'center', justifyContent: 'center' }}
+                    >
+                      <Ionicons name="eye-outline" size={20} color="#60a5fa" />
+                    </Pressable>
+                  </View>
+                  <Pressable
+                    onPress={() => downloadArtifactFile(art)}
+                    disabled={downloadingArtId === art.id}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                      backgroundColor: downloadingArtId === art.id ? '#d4d4d8' : '#f4f4f5',
+                      borderRadius: 999,
+                      paddingVertical: 12,
+                      opacity: downloadingArtId === art.id ? 0.75 : 1,
+                    }}
+                  >
+                    {downloadingArtId === art.id ? (
+                      <ActivityIndicator size="small" color="#0b0b0c" />
+                    ) : (
+                      <Ionicons name="download-outline" size={18} color="#0b0b0c" />
+                    )}
+                    <Text style={{ fontSize: 14.5, fontWeight: '800', color: '#0b0b0c' }}>
+                      {downloadingArtId === art.id ? 'Downloading…' : 'Download'}
+                    </Text>
+                  </Pressable>
+                </View>
+                {!!ARTIFACT_NOTES[art.type] && (
+                  <Text style={{ fontSize: 12.5, lineHeight: 18, color: uiTheme.sub, paddingHorizontal: 2 }}>
+                    {ARTIFACT_NOTES[art.type]}
+                  </Text>
+                )}
+                {!!(ARTIFACT_SUGGESTIONS[art.type] || []).length && (
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                    {(ARTIFACT_SUGGESTIONS[art.type] || []).map((sg) => (
+                      <Pressable
+                        key={sg.label}
+                        disabled={busy}
+                        onPress={() => send(sg.prompt, { modeOverride: 'chat' })}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 5,
+                          backgroundColor: isLightTheme ? '#e8f0ff' : 'rgba(59,130,246,0.16)',
+                          borderRadius: 999,
+                          paddingHorizontal: 12,
+                          paddingVertical: 8,
+                          opacity: busy ? 0.5 : 1,
+                        }}
+                      >
+                        <Text style={{ fontSize: 13, fontWeight: '700', color: '#60a5fa' }}>{sg.label}</Text>
+                        <Ionicons name="arrow-up-right-outline" size={14} color="#60a5fa" />
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
               </View>
             )) : null}
             {!!m.images && m.images.length > 0 && renderImageTool(m)}
@@ -5531,6 +5707,87 @@ function AppShell() {
         </Modal>
         </>
       )}
+
+        <Modal visible={!!previewArt} animationType="slide" onRequestClose={() => setPreviewArt(null)}>
+          {!!previewArt && (
+            <View style={{ flex: 1, backgroundColor: uiTheme.bg }}>
+              <SafeAreaView style={{ flex: 1 }} edges={['top', 'left', 'right', 'bottom']}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 18, paddingVertical: 12 }}>
+                  <FileBadge format={previewArt.format} size={42} />
+                  <View style={{ flex: 1 }}>
+                    <Text numberOfLines={1} style={{ fontSize: 15.5, fontWeight: '700', color: uiTheme.text }}>{previewArt.filename}</Text>
+                    <Text style={{ fontSize: 12, color: uiTheme.sub, marginTop: 1 }}>
+                      {`${fileBrandName(previewArt.format)} · ${fmtBytes(previewArt.size || 0)}${previewArt.validation === 'passed' ? ' · Validated' : ''}`}
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() => downloadArtifactFile(previewArt)}
+                    disabled={downloadingArtId === previewArt.id}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: '#f4f4f5', borderRadius: 999, paddingHorizontal: 14, paddingVertical: 9, opacity: downloadingArtId === previewArt.id ? 0.7 : 1 }}
+                  >
+                    {downloadingArtId === previewArt.id ? (
+                      <ActivityIndicator size="small" color="#0b0b0c" />
+                    ) : (
+                      <Ionicons name="download-outline" size={16} color="#0b0b0c" />
+                    )}
+                    <Text style={{ fontSize: 13, fontWeight: '800', color: '#0b0b0c' }}>Download</Text>
+                  </Pressable>
+                  <Pressable onPress={() => setPreviewArt(null)} hitSlop={10} accessibilityLabel="Close preview" style={{ width: 40, height: 40, borderRadius: 20, backgroundColor: isLightTheme ? '#e8e8ec' : '#242426', alignItems: 'center', justifyContent: 'center' }}>
+                    <Ionicons name="close" size={20} color={uiTheme.icon} />
+                  </Pressable>
+                </View>
+                {previewLoading ? (
+                  <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 14 }}>
+                    <ActivityIndicator size="large" color="#60a5fa" />
+                    <Text style={{ fontSize: 14, color: uiTheme.sub }}>Loading preview…</Text>
+                  </View>
+                ) : ['pdf', 'html', 'svg'].includes(String(previewArt.format || '').toLowerCase()) && !previewWebFailed ? (
+                  <WebView
+                    source={{
+                      uri: `${Ai.getBaseUrl()}/api/artifacts/${previewArt.id}/download?inline=1`,
+                      headers: { 'X-Auth-Token': Ai.getToken() || '' },
+                    }}
+                    style={{ flex: 1, backgroundColor: '#ffffff' }}
+                    startInLoadingState
+                    onError={() => { setPreviewWebFailed(true); loadTextPreview(previewArt); }}
+                    onHttpError={() => { setPreviewWebFailed(true); loadTextPreview(previewArt); }}
+                  />
+                ) : previewExtract ? (
+                  <ScrollView contentContainerStyle={{ paddingHorizontal: 22, paddingBottom: 36 }}>
+                    {!!previewExtract.entries && previewExtract.entries.length ? (
+                      <View style={{ gap: 4, marginBottom: 14 }}>
+                        {previewExtract.entries.map((en) => (
+                          <Text key={en} style={{ fontFamily: MONO, fontSize: 12.5, color: uiTheme.sub }}>{en}</Text>
+                        ))}
+                      </View>
+                    ) : null}
+                    {(previewExtract.text || '').split('\n').map((ln, li) => {
+                      const tt = ln.trim();
+                      if (!tt) return <View key={li} style={{ height: 8 }} />;
+                      const isHead = /^([A-Z][A-Z0-9 /&:-]{3,44}|Sheet "|Slide \d+:|--- .* ---)$/.test(tt);
+                      return (
+                        <Text
+                          key={li}
+                          style={isHead
+                            ? { fontSize: 16, fontWeight: '800', color: uiTheme.text, marginTop: 14, marginBottom: 4 }
+                            : { fontSize: 15, lineHeight: 22, color: uiTheme.text, marginBottom: 4 }}
+                        >
+                          {tt}
+                        </Text>
+                      );
+                    })}
+                  </ScrollView>
+                ) : (
+                  <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 30 }}>
+                    <Text style={{ fontSize: 14.5, lineHeight: 21, color: uiTheme.sub, textAlign: 'center' }}>
+                      No inline preview for this file — use Download to open it in another app.
+                    </Text>
+                  </View>
+                )}
+              </SafeAreaView>
+            </View>
+          )}
+        </Modal>
 
         <Modal visible={!!lightbox} transparent animationType="fade" onRequestClose={() => setLightbox(null)}>
           <View style={styles.lightbox}>
