@@ -703,6 +703,15 @@ export function classifyIntent(text, history, attachment, currentMode) {
       missingOptional,
     };
   }
+  if (/\b(diagram|flowchart|flow chart|mind\s?map|uml|sequence diagram|er diagram|entity[- ]relationship|architecture diagram)\b/i.test(t)) {
+    return { intent: 'creation', subtype: 'diagram', decision: 'EXECUTE', specialist: 'designer', subject: t, missingOptional };
+  }
+  if (/\b(explain|show|illustrate)\b[^.\n]{0,30}\bvisually\b/i.test(t) || /\bvisual explanation\b/i.test(t) || /\b(show me how)\b/i.test(t)) {
+    return { intent: 'creation', subtype: 'diagram', decision: 'EXECUTE', specialist: 'designer', subject: t, missingOptional };
+  }
+  if (/\b(chart|graph|histogram|plot)\b/i.test(t) && /\b(create|make|generate|show|build|draw|plot)\b/i.test(t)) {
+    return { intent: 'creation', subtype: 'chart', decision: 'EXECUTE', specialist: 'analyst', subject: t, missingOptional };
+  }
   if (/\b(trending|latest|current(ly)?|today|tonight|this week|news|weather|rankings?|charts?|top\s+songs?|prices?\s+(?:now|today)|deep[- ]search|search|research|look\s?up|find information|information about|all about|everything about)\b/i.test(t)) {
     return { intent: 'research', subtype: 'live_information', decision: 'RESEARCH', specialist: 'researcher', subject: t, missingOptional };
   }
@@ -1317,7 +1326,7 @@ export function autoConfigureRequest(text, history, attachment, currentMode) {
 
   // 4d. FILE GENERATION intents (document/PDF/spreadsheet/presentation/ZIP):
   // produce a real downloadable artifact via the generation engines.
-  if (intentInfo.intent === 'creation' && ['document', 'pdf', 'spreadsheet', 'presentation', 'zip'].includes(intentInfo.subtype)) {
+  if (intentInfo.intent === 'creation' && ['document', 'pdf', 'spreadsheet', 'presentation', 'zip', 'diagram', 'chart'].includes(intentInfo.subtype)) {
     return {
       action: 'file_generate',
       kind: intentInfo.subtype,
@@ -1886,6 +1895,29 @@ export async function generateFile(kind, payload, signal) {
       throw new Error(d.error || `File generation returned HTTP ${r.status}.`);
     }
     return { ...d.artifacts[0], message: d.message, job_id: d.job_id };
+  } finally {
+    deadline.dispose();
+  }
+}
+
+export const SUPPORTED_DOC_EXTS = ['pdf', 'docx', 'xlsx', 'xls', 'pptx', 'zip', 'csv', 'txt', 'md', 'html', 'htm', 'svg', 'sql', 'js', 'ts', 'json', 'xml', 'py', 'css'];
+
+// Send an attached document to the backend extractor (DOCX/PDF/XLSX/PPTX/
+// ZIP/CSV/text) and return its extracted text/structure for grounding.
+export async function extractFileContent(file, signal) {
+  const b64 = await FileSystem.readAsStringAsync(file.uri, { encoding: FileSystem.EncodingType.Base64 });
+  const dataUri = `data:application/octet-stream;base64,${b64}`;
+  const deadline = makeDeadline(signal, 90000, 'file reading');
+  try {
+    const r = await request(state.base + '/api/files/extract', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ filename: file.name || 'file', dataUri }),
+      signal: deadline.signal,
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || `Could not read that file (HTTP ${r.status}).`);
+    return d;
   } finally {
     deadline.dispose();
   }

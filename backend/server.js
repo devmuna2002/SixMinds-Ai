@@ -14,6 +14,8 @@ import PDFDocument from 'pdfkit';
 import ExcelJS from 'exceljs';
 import PptxGenJS from 'pptxgenjs';
 import JSZip from 'jszip';
+import mammoth from 'mammoth';
+import pdfParse from 'pdf-parse/lib/pdf-parse.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, '.env') });
@@ -988,6 +990,8 @@ function genExtMime(kind) {
     case 'presentation': return ['pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'];
     case 'zip': return ['zip', 'application/zip'];
     case 'html': return ['html', 'text/html'];
+    case 'diagram': return ['svg', 'image/svg+xml'];
+    case 'chart': return ['svg', 'image/svg+xml'];
     default: return ['txt', 'text/plain'];
   }
 }
@@ -999,6 +1003,8 @@ const GEN_SYSTEMS = {
   presentation: 'You generate presentation content. Reply with ONLY JSON: {"title":string,"subtitle":string,"slides":[{"title":string,"bullets":[string]}]}. Create 5-9 slides with short, readable bullet points.',
   zip: 'You generate a complete small project as files. Reply with ONLY JSON: {"title":string,"files":[{"path":string,"content":string}]}. Include a README.md describing the project, complete usable source files (no empty files, no placeholders), and relative paths only (e.g. "index.html", "src/app.js"). Keep every file concise so the whole JSON fits in one reply.',
   html: 'You generate a complete standalone web page. Reply with ONLY JSON: {"title":string,"html":string}. The html must be a full <!DOCTYPE html> document with inline <style> and any <script> inline, no external requests, professional design.',
+  diagram: 'You generate structured diagram content. Reply with ONLY JSON: {"title":string,"type":"flowchart|er|mindmap","nodes":[{"id":string,"label":string}],"edges":[{"from":string,"to":string,"label":string}]}. Node ids short (a,b,c). Labels concise; ER entity labels may include attribute lines separated by \\n (first line = entity name). Use supplied context facts.',
+  chart: 'You generate structured chart data. Reply with ONLY JSON: {"title":string,"type":"bar|line|pie","labels":[string],"values":[number],"unit":string,"dataNote":string}. Use the exact numbers the user supplied when given; if you must illustrate with plausible values, say so in dataNote ("Illustrative values").',
 };
 
 async function buildDocx(content) {
@@ -1150,12 +1156,15 @@ const GEN_BUILDERS = {
   presentation: buildPptx,
   zip: buildZip,
   html: buildHtml,
+  diagram: async (c) => buildDiagramSvg(c),
+  chart: async (c) => buildChartSvg(c),
 };
 
 async function validateGenBuffer(kind, buf) {
   if (!buf || buf.length < 256) return { ok: false, reason: 'output too small' };
   if (kind === 'pdf') return { ok: buf.subarray(0, 4).toString() === '%PDF', reason: 'not a valid PDF' };
   if (kind === 'html') return { ok: /<html[\s>]/i.test(buf.toString('utf8').slice(0, 2000)), reason: 'missing html document' };
+  if (kind === 'diagram' || kind === 'chart') return { ok: buf.toString('utf8').includes('<svg'), reason: 'missing svg root' };
   try {
     const zip = await JSZip.loadAsync(buf);
     const names = Object.keys(zip.files);
@@ -1257,6 +1266,284 @@ app.delete('/api/artifacts/:id', auth, (req, res) => {
   try { fs.unlinkSync(row.storage_path); } catch (e) {}
   db.prepare('DELETE FROM artifacts WHERE id=?').run(row.id);
   res.json({ ok: true });
+});
+
+// ---- Visual intelligence: diagram + chart SVG engines ----
+function svgEscape(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function buildDiagramSvg(content) {
+  const nodes = (Array.isArray(content.nodes) ? content.nodes : []).filter((n) => n && n.id).slice(0, 40);
+  const byId = new Map(nodes.map((n) => [String(n.id), n]));
+  const edges = (Array.isArray(content.edges) ? content.edges : [])
+    .filter((e) => e && byId.has(String(e.from)) && byId.has(String(e.to))).slice(0, 60);
+  if (!nodes.length) throw new Error('Diagram contained no nodes.');
+  const type = String(content.type || 'flowchart').toLowerCase();
+  const title = content.title ? String(content.title) : '';
+  const titleH = title ? 44 : 0;
+  const pad = 24;
+  const defs = '<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="#2563eb"/></marker></defs>';
+
+  if (type === 'mindmap') {
+    const W = 920;
+    const H = 560 + titleH;
+    const cx = W / 2;
+    const cy = H / 2 + titleH / 2;
+    const others = nodes.slice(1);
+    const pos = new Map();
+    pos.set(String(nodes[0].id), { x: cx - 90, y: cy - 26, w: 180, h: 52 });
+    others.forEach((n, i) => {
+      const a = (i / Math.max(1, others.length)) * Math.PI * 2 - Math.PI / 2;
+      const px = cx + Math.cos(a) * 310;
+      const py = cy + Math.sin(a) * 195;
+      pos.set(String(n.id), { x: Math.max(8, Math.min(W - 188, px - 90)), y: Math.max(titleH + 8, Math.min(H - 60, py - 26)), w: 180, h: 52 });
+    });
+    let out = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${defs}<rect width="100%" height="100%" fill="#ffffff"/>`;
+    if (title) out += `<text x="${pad}" y="${pad + 20}" font-family="Arial" font-size="22" font-weight="bold" fill="#111827">${svgEscape(title)}</text>`;
+    const centre = (id) => { const p = pos.get(id); return { x: p.x + p.w / 2, y: p.y + p.h / 2 }; };
+    for (const e of edges) {
+      const a = centre(String(e.from));
+      const b = centre(String(e.to));
+      out += `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="#2563eb" stroke-width="2" marker-end="url(#arr)"/>`;
+      if (e.label) out += `<text x="${(a.x + b.x) / 2}" y="${(a.y + b.y) / 2 - 6}" font-family="Arial" font-size="11" fill="#374151" text-anchor="middle">${svgEscape(e.label)}</text>`;
+    }
+    for (const n of nodes) {
+      const p = pos.get(String(n.id));
+      out += `<rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="12" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>`;
+      out += `<text x="${p.x + p.w / 2}" y="${p.y + p.h / 2 + 5}" font-family="Arial" font-size="13" font-weight="bold" fill="#111827" text-anchor="middle">${svgEscape(String(n.label || n.id).split('\n')[0].slice(0, 34))}</text>`;
+    }
+    return Buffer.from(out + '</svg>', 'utf8');
+  }
+
+  // Flowchart / ER: layered left-to-right layout by longest path.
+  const level = new Map(nodes.map((n) => [String(n.id), 0]));
+  for (let iter = 0; iter < nodes.length; iter++) {
+    let changed = false;
+    for (const e of edges) {
+      const lf = level.get(String(e.from)) ?? 0;
+      const lt = level.get(String(e.to)) ?? 0;
+      if (lt < lf + 1) { level.set(String(e.to), lf + 1); changed = true; }
+    }
+    if (!changed) break;
+  }
+  const byLevel = new Map();
+  for (const n of nodes) {
+    const l = level.get(String(n.id)) ?? 0;
+    if (!byLevel.has(l)) byLevel.set(l, []);
+    byLevel.get(l).push(n);
+  }
+  const boxW = 210;
+  const gapX = 90;
+  const gapY = 30;
+  const nodeLines = (n) => String(n.label || n.id).split('\n').slice(0, 6);
+  const nodeH = (n) => Math.min(130, 24 + nodeLines(n).length * 16);
+  const maxLevel = Math.max(0, ...[...level.values()]);
+  let maxColH = 0;
+  const colHeights = new Map();
+  for (const [l, list] of byLevel) {
+    const h = list.reduce((sum, n) => sum + nodeH(n), 0) + Math.max(0, list.length - 1) * gapY;
+    colHeights.set(l, h);
+    if (h > maxColH) maxColH = h;
+  }
+  const W = pad * 2 + (maxLevel + 1) * boxW + maxLevel * gapX;
+  const H = titleH + pad * 2 + maxColH;
+  const pos = new Map();
+  for (const [l, list] of byLevel) {
+    let y = titleH + pad;
+    for (const n of list) {
+      pos.set(String(n.id), { x: pad + l * (boxW + gapX), y, w: boxW, h: nodeH(n) });
+      y += nodeH(n) + gapY;
+    }
+  }
+  const centre = (id) => { const p = pos.get(id); return p ? { x: p.x + p.w / 2, y: p.y + p.h / 2 } : null; };
+  let out = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${defs}<rect width="100%" height="100%" fill="#ffffff"/>`;
+  if (title) out += `<text x="${pad}" y="${pad + 20}" font-family="Arial" font-size="22" font-weight="bold" fill="#111827">${svgEscape(title)}</text>`;
+  for (const e of edges) {
+    const pa = pos.get(String(e.from));
+    const pb = pos.get(String(e.to));
+    if (!pa || !pb) continue;
+    const a = centre(String(e.from));
+    const b = centre(String(e.to));
+    let sx; let sy; let tx; let ty;
+    if (pb.x >= pa.x + pa.w - 1) { sx = pa.x + pa.w; sy = a.y; tx = pb.x; ty = b.y; }
+    else { sx = a.x; sy = pa.y + pa.h; tx = b.x; ty = pb.y; }
+    out += `<line x1="${sx}" y1="${sy}" x2="${tx}" y2="${ty}" stroke="#2563eb" stroke-width="2" marker-end="url(#arr)"/>`;
+    if (e.label) out += `<text x="${(sx + tx) / 2}" y="${(sy + ty) / 2 - 6}" font-family="Arial" font-size="11" fill="#374151" text-anchor="middle">${svgEscape(e.label)}</text>`;
+  }
+  for (const n of nodes) {
+    const p = pos.get(String(n.id));
+    if (!p) continue;
+    out += `<rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>`;
+    nodeLines(n).forEach((ln, li) => {
+      out += `<text x="${p.x + p.w / 2}" y="${p.y + 24 + li * 16}" font-family="Arial" font-size="12" ${li === 0 ? 'font-weight="bold" fill="#111827"' : 'fill="#374151"'} text-anchor="middle">${svgEscape(ln.slice(0, 36))}</text>`;
+    });
+  }
+  return Buffer.from(out + '</svg>', 'utf8');
+}
+
+function buildChartSvg(content) {
+  const rawType = String(content.type || 'bar').toLowerCase();
+  const type = ['bar', 'line', 'pie'].includes(rawType) ? rawType : 'bar';
+  const labels = (Array.isArray(content.labels) ? content.labels : []).map(String).slice(0, 12);
+  const values = (Array.isArray(content.values) ? content.values : []).map((v) => Number(v) || 0).slice(0, 12);
+  if (!labels.length || values.length !== labels.length) throw new Error('Chart needs matching labels and values.');
+  const palette = ['#2563eb', '#16a34a', '#f59e0b', '#dc2626', '#7c3aed', '#0891b2', '#db2777', '#65a30d', '#ea580c', '#4f46e5', '#0d9488', '#9333ea'];
+  const title = content.title ? String(content.title) : '';
+  const note = content.dataNote ? String(content.dataNote) : '';
+  const W = 900;
+  const H = 540;
+  const titleH = title ? 40 : 12;
+  let out = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><rect width="100%" height="100%" fill="#ffffff"/>`;
+  if (title) out += `<text x="${W / 2}" y="32" font-family="Arial" font-size="22" font-weight="bold" fill="#111827" text-anchor="middle">${svgEscape(title)}</text>`;
+
+  if (type === 'pie') {
+    const total = values.reduce((a2, b2) => a2 + b2, 0);
+    if (!(total > 0)) throw new Error('Pie chart values must add up to more than zero.');
+    const cx = 320;
+    const cy = titleH + (H - titleH) / 2;
+    const rad = 170;
+    let ang = -Math.PI / 2;
+    values.forEach((v, i) => {
+      const frac = v / total;
+      const a2 = ang + frac * Math.PI * 2;
+      const x1 = cx + rad * Math.cos(ang);
+      const y1 = cy + rad * Math.sin(ang);
+      const x2 = cx + rad * Math.cos(a2);
+      const y2 = cy + rad * Math.sin(a2);
+      const large = frac > 0.5 ? 1 : 0;
+      out += `<path d="M${cx},${cy} L${x1.toFixed(1)},${y1.toFixed(1)} A${rad},${rad} 0 ${large} 1 ${x2.toFixed(1)},${y2.toFixed(1)} Z" fill="${palette[i % palette.length]}" stroke="#ffffff" stroke-width="2"/>`;
+      ang = a2;
+    });
+    values.forEach((v, i) => {
+      const pct = Math.round((v / total) * 100);
+      out += `<rect x="540" y="${titleH + 70 + i * 30}" width="16" height="16" fill="${palette[i % palette.length]}"/>`;
+      out += `<text x="564" y="${titleH + 83 + i * 30}" font-family="Arial" font-size="14" fill="#111827">${svgEscape(labels[i])} — ${pct}%</text>`;
+    });
+  } else {
+    const x0 = 80;
+    const x1 = W - 40;
+    const y0 = titleH + 24;
+    const y1 = H - 80;
+    const maxV = Math.max(...values, 1) * 1.15;
+    const fmt = (num) => (Number.isInteger(num) ? String(num) : num.toFixed(1));
+    for (let g = 0; g <= 4; g++) {
+      const gy = y1 - ((y1 - y0) * g) / 4;
+      const gv = (maxV * g) / 4;
+      out += `<line x1="${x0}" y1="${gy.toFixed(1)}" x2="${x1}" y2="${gy.toFixed(1)}" stroke="#e5e7eb" stroke-width="1"/>`;
+      out += `<text x="${x0 - 10}" y="${(gy + 4).toFixed(1)}" font-family="Arial" font-size="12" fill="#6b7280" text-anchor="end">${fmt(Math.round(gv * 10) / 10)}</text>`;
+    }
+    out += `<line x1="${x0}" y1="${y0}" x2="${x0}" y2="${y1}" stroke="#9ca3af" stroke-width="1.5"/>`;
+    out += `<line x1="${x0}" y1="${y1}" x2="${x1}" y2="${y1}" stroke="#9ca3af" stroke-width="1.5"/>`;
+    const slot = (x1 - x0) / labels.length;
+    if (type === 'bar') {
+      values.forEach((v, i) => {
+        const bw = slot * 0.6;
+        const bx = x0 + i * slot + (slot - bw) / 2;
+        const bh = ((y1 - y0) * v) / maxV;
+        const by = y1 - bh;
+        out += `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" fill="${palette[i % palette.length]}"/>`;
+        out += `<text x="${(bx + bw / 2).toFixed(1)}" y="${(by - 6).toFixed(1)}" font-family="Arial" font-size="13" font-weight="bold" fill="#111827" text-anchor="middle">${fmt(v)}</text>`;
+        out += `<text x="${(bx + bw / 2).toFixed(1)}" y="${y1 + 22}" font-family="Arial" font-size="12" fill="#374151" text-anchor="middle">${svgEscape(labels[i].slice(0, 14))}</text>`;
+      });
+    } else {
+      const pts = values.map((v, i) => {
+        const px = x0 + slot * (i + 0.5);
+        const py = y1 - ((y1 - y0) * v) / maxV;
+        return { px, py, v };
+      });
+      out += `<polyline points="${pts.map((p) => `${p.px.toFixed(1)},${p.py.toFixed(1)}`).join(' ')}" fill="none" stroke="#2563eb" stroke-width="3"/>`;
+      pts.forEach((p, i) => {
+        out += `<circle cx="${p.px.toFixed(1)}" cy="${p.py.toFixed(1)}" r="5" fill="#2563eb"/>`;
+        out += `<text x="${p.px.toFixed(1)}" y="${(p.py - 12).toFixed(1)}" font-family="Arial" font-size="13" font-weight="bold" fill="#111827" text-anchor="middle">${fmt(p.v)}</text>`;
+        out += `<text x="${p.px.toFixed(1)}" y="${y1 + 22}" font-family="Arial" font-size="12" fill="#374151" text-anchor="middle">${svgEscape(labels[i].slice(0, 14))}</text>`;
+      });
+    }
+  }
+  if (note) out += `<text x="${W / 2}" y="${H - 12}" font-family="Arial" font-size="12" fill="#9ca3af" text-anchor="middle">${svgEscape(note)}</text>`;
+  out += '</svg>';
+  return Buffer.from(out, 'utf8');
+}
+
+// ---- Universal file understanding: extract text/data from uploads ----
+async function extractUploadedFile(filename, buf) {
+  const ext = (String(filename || '').match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || '';
+  if (ext === 'docx') {
+    const r = await mammoth.extractRawText({ buffer: buf });
+    return { type: 'docx', text: String(r.value || '').slice(0, 16000) };
+  }
+  if (ext === 'pdf') {
+    const r = await pdfParse(buf);
+    return { type: 'pdf', text: String(r.text || '').slice(0, 16000), pages: r.numpages };
+  }
+  if (ext === 'xlsx' || ext === 'xls') {
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buf);
+    const sheets = [];
+    for (const ws of wb.worksheets) {
+      const lines = [];
+      ws.eachRow({ includeEmpty: false }, (row) => {
+        if (lines.length >= 200) return;
+        const vals = (row.values || []).slice(1).map((v) => {
+          if (v && typeof v === 'object') return v.text ?? v.result ?? '';
+          return v ?? '';
+        });
+        lines.push(vals.join(' | '));
+      });
+      sheets.push({ name: ws.name, text: lines.join('\n').slice(0, 6000) });
+    }
+    return { type: ext, sheets, text: sheets.map((s) => `Sheet "${s.name}":\n${s.text}`).join('\n\n').slice(0, 16000) };
+  }
+  if (ext === 'pptx') {
+    const zip = await JSZip.loadAsync(buf);
+    const slideNames = Object.keys(zip.files).filter((n) => /^ppt\/slides\/slide\d+\.xml$/.test(n)).sort();
+    const slides = [];
+    for (const name of slideNames) {
+      const xml = await zip.file(name).async('string');
+      const texts = [...xml.matchAll(/<a:t>([^<]*)<\/a:t>/g)].map((m) => decodeSearchEntities(m[1]));
+      slides.push({ slide: name.replace(/\D/g, ''), text: texts.join(' ').slice(0, 1500) });
+    }
+    return { type: 'pptx', slides, text: slides.map((s) => `Slide ${s.slide}: ${s.text}`).join('\n').slice(0, 16000) };
+  }
+  if (ext === 'zip') {
+    const zip = await JSZip.loadAsync(buf);
+    const entries = Object.keys(zip.files).filter((n) => !zip.files[n].dir).slice(0, 200);
+    const textExts = ['txt', 'md', 'html', 'htm', 'js', 'ts', 'json', 'csv', 'xml', 'sql', 'py', 'css', 'svg'];
+    const parts = [];
+    for (const name of entries) {
+      const e2 = (name.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || '';
+      if (!textExts.includes(e2)) continue;
+      try {
+        const f = zip.file(name);
+        const content = await f.async('string');
+        if (content.length <= 20000) parts.push(`--- ${name} ---\n${content.slice(0, 3000)}`);
+      } catch (err) { /* skip unreadable entry */ }
+      if (parts.join('\n').length > 12000) break;
+    }
+    return { type: 'zip', entries, text: parts.join('\n\n').slice(0, 14000) };
+  }
+  if (['csv', 'txt', 'md', 'html', 'htm', 'svg', 'sql', 'js', 'ts', 'json', 'xml', 'py', 'css'].includes(ext)) {
+    return { type: ext, text: buf.toString('utf8').slice(0, 16000) };
+  }
+  const err = new Error(`Unsupported file type ".${ext || '?'}". Supported: PDF, DOCX, XLSX, PPTX, ZIP, CSV, TXT, MD, HTML, SVG, SQL, JSON, XML, JS/TS, Python, CSS.`);
+  err.unsupported = true;
+  throw err;
+}
+
+app.post('/api/files/extract', auth, async (req, res) => {
+  const filename = String(req.body?.filename || 'file').slice(0, 200);
+  const dataUri = String(req.body?.dataUri || '');
+  const m = dataUri.match(/^data:[^;,]+;base64,([\s\S]*)$/);
+  if (!m) return res.status(400).json({ error: 'Expected base64 file content (data URI).' });
+  const buf = Buffer.from(m[1], 'base64');
+  if (!buf.length) return res.status(400).json({ error: 'The attached file is empty.' });
+  if (buf.length > 12 * 1024 * 1024) return res.status(413).json({ error: 'File is too large (max 12 MB).' });
+  try {
+    const out = await extractUploadedFile(filename, buf);
+    res.json({ filename, size: buf.length, ...out });
+  } catch (e) {
+    res.status(e.unsupported ? 415 : 422).json({ error: String(e.message || 'Could not read that file.') });
+  }
 });
 
 app.post('/api/auth/register', async (req, res) => {

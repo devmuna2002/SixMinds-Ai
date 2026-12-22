@@ -28,6 +28,7 @@ import * as Clipboard from 'expo-clipboard';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
+import * as DocumentPicker from 'expo-document-picker';
 import * as Speech from 'expo-speech';
 import * as FileSystem from 'expo-file-system';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -973,8 +974,10 @@ function AppShell() {
     const att = o.attachmentOverride !== undefined ? o.attachmentOverride : attachment;
     const userMsg = o.userMsg || {
       id: uid(), role: 'user', text, mode: effMode, ts: Date.now(),
-      attachmentUri: att ? att.uri : null,
-      attachmentUris: att ? (att.uris && att.uris.length ? att.uris : [att.uri]) : null,
+      attachmentUri: att && !att.document ? att.uri : null,
+      attachmentUris: att && !att.document ? (att.uris && att.uris.length ? att.uris : [att.uri]) : null,
+      fileUri: att && att.document ? att.uri : null,
+      fileName: att && att.document ? att.name : null,
       imagePrompt: effMode === 'image' ? text : null,
     };
     if (!o.skipUserBubble) pushMessages(convId, [userMsg]);
@@ -1009,6 +1012,20 @@ function AppShell() {
       const convForRoute = conversations.find((c) => c.id === convId) || activeConv || { messages: [] };
       const historyForRoute = o.baseMessages ? o.baseMessages : (convForRoute.messages || []);
       const route = Ai.autoConfigureRequest(text, historyForRoute, att, effMode);
+
+      // Attached document: extract its real contents now and persist an
+      // excerpt on the message so follow-up turns keep document context.
+      if (att && att.document && att.uri && route.action === 'chat') {
+        setBusyFor(convId, 'Reading your document…');
+        const extracted = await Ai.extractFileContent(att, signal);
+        const docText = String(extracted.text || '').slice(0, 4000);
+        if (docText) {
+          patchConv(convId, (c) => ({
+            ...c,
+            messages: c.messages.map((m) => (m.id === userMsg.id ? { ...m, extractedText: docText, fileType: extracted.type || null } : m)),
+          }));
+        }
+      }
 
       if (route.action === 'image_edit' && att && att.uri) {
         setBusyFor(convId, 'editing image…');
@@ -1104,9 +1121,10 @@ function AppShell() {
         if (m.role === 'user') {
           const uris = Ai.messageImageUris(m);
           const imgs = uris.filter((u) => activeUris.includes(u)).map((u) => activeDataByUri[u]).filter(Boolean);
-          const content = imgs.length
-            ? Ai.userContentWithImages(String(m.text || '[shared a photo]'), imgs)
-            : String(m.text || (uris.length ? '[image attached earlier in this conversation]' : ''));
+          let baseText = String(m.text || (uris.length ? '[shared a photo]' : ''));
+          if (m.fileName && m.extractedText) baseText = `${baseText}\n\n[Extracted text from attached document "${m.fileName}"]:\n${String(m.extractedText).slice(0, 4000)}`;
+          else if (m.fileName) baseText = `${baseText} [document attached: ${m.fileName}]`;
+          const content = imgs.length ? Ai.userContentWithImages(baseText, imgs) : baseText;
           if (content) {
             const entry = { role: 'user', content, _src: m };
             allChatMessages.push(entry);
@@ -1330,6 +1348,44 @@ function AppShell() {
       }
     } catch (e) {
       Alert.alert('Camera', 'Camera is not available on this device.');
+    }
+  };
+  const pickDocument = async () => {
+    try {
+      const res = await DocumentPicker.getDocumentAsync({
+        type: [
+          'application/pdf',
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+          'application/zip',
+          'text/csv',
+          'text/plain',
+          'text/markdown',
+          'text/html',
+          'application/json',
+          'text/x-python',
+          'text/javascript',
+        ],
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+      if (res.canceled || !res.assets || !res.assets[0]) return;
+      const a = res.assets[0];
+      const ext = String(a.name || '').match(/\.([a-z0-9]+)$/i);
+      const extVal = ext ? ext[1].toLowerCase() : '';
+      if (!Ai.SUPPORTED_DOC_EXTS.includes(extVal)) {
+        Alert.alert('Unsupported file', `".${extVal || '?'}" files are not supported yet. Please attach a PDF, DOCX, XLSX, PPTX, ZIP, CSV or text file.`);
+        return;
+      }
+      if (a.size && a.size > 12 * 1024 * 1024) {
+        Alert.alert('File too large', 'That file is larger than 12 MB. Please choose a smaller file.');
+        return;
+      }
+      const persisted = await Ai.persistImageUri(a.uri);
+      setAttachment({ uri: persisted, name: a.name || 'document', document: true, uris: [] });
+    } catch (e) {
+      Alert.alert('Files', 'Could not open the file picker on this device.');
     }
   };
   const saveImageToPhone = async (uri) => {
@@ -1810,10 +1866,18 @@ function AppShell() {
   const attachChip = attachment ? (
     <View style={{ gap: 8, marginBottom: 8 }}>
       <View style={styles.attachChip}>
-        <RNImage source={{ uri: attachment.uri }} style={styles.attachThumb} />
+        {attachment.document ? (
+          <View style={{ width: 32, height: 32, borderRadius: 8, backgroundColor: '#1d2b53', alignItems: 'center', justifyContent: 'center' }}>
+            <Ionicons name="document-text-outline" size={18} color="#93c5fd" />
+          </View>
+        ) : (
+          <RNImage source={{ uri: attachment.uri }} style={styles.attachThumb} />
+        )}
         <View style={{ flex: 1 }}>
           <Text style={styles.attachName} numberOfLines={1}>{attachment.name || 'Selected image'}</Text>
-          <Text style={{ fontSize: 12, color: '#93c5fd', marginTop: 1 }}>What would you like me to do with this image?</Text>
+          <Text style={{ fontSize: 12, color: '#93c5fd', marginTop: 1 }}>
+            {attachment.document ? 'Document attached — ask me to explain, summarise or analyse it.' : 'What would you like me to do with this image?'}
+          </Text>
         </View>
         <Pressable onPress={() => { setAttachment(null); setImagePromptAsk(false); }} hitSlop={8}>
           <Ionicons name="close-circle" size={22} color="#ffffff" />
@@ -1826,6 +1890,7 @@ function AppShell() {
           ))}
         </View>
       ) : null}
+      {!attachment.document ? (
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingHorizontal: 2 }}>
         {[
           { label: 'Describe it', prompt: 'Describe this image in detail.' },
@@ -1849,6 +1914,7 @@ function AppShell() {
           </Pressable>
         ))}
       </ScrollView>
+      ) : null}
     </View>
   ) : null;
 
@@ -2015,6 +2081,7 @@ function AppShell() {
       case 'xlsx': return 'grid-outline';
       case 'pptx': return 'easel-outline';
       case 'zip': return 'archive-outline';
+      case 'svg': return 'shapes-outline';
       case 'html': return 'globe-outline';
       default: return 'document-text-outline';
     }
@@ -5313,7 +5380,7 @@ function AppShell() {
                   <Text style={styles.plusQuickTxt}>Camera</Text>
                 </Pressable>
                 <Pressable
-                  onPress={() => { setModeMenuOpen(false); setTimeout(() => pickAttachment(), 180); }}
+                  onPress={() => { setModeMenuOpen(false); setTimeout(() => pickDocument(), 180); }}
                   style={styles.plusQuickTile}
                 >
                   <Ionicons name="attach-outline" size={26} color="#f4f4f5" />
@@ -5370,6 +5437,8 @@ function AppShell() {
                   { icon: 'grid-outline', color: '#4ade80', label: 'Create spreadsheet (Excel)', starter: 'Create an Excel spreadsheet: ' },
                   { icon: 'easel-outline', color: '#fbbf24', label: 'Create presentation', starter: 'Create a PowerPoint presentation: ' },
                   { icon: 'archive-outline', color: '#a78bfa', label: 'Create ZIP project', starter: 'Create a project ZIP: ' },
+                  { icon: 'git-branch-outline', color: '#60a5fa', label: 'Generate diagram', starter: 'Create a diagram of ' },
+                  { icon: 'bar-chart-outline', color: '#4ade80', label: 'Create chart', starter: 'Create a bar chart of ' },
                 ].map((row) => (
                   <Pressable
                     key={row.label}

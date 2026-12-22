@@ -108,10 +108,23 @@ existing architecture — no rebuild, auth/API/models/DB/history preserved.
 - **Live-verified:** CV DOCX (9.6 KB, validated), PDF report (7 KB),
   café budget XLSX (7.5 KB), marketing PPTX (92 KB), project ZIP —
   all downloadable with correct signatures. Evaluation suite 213/213.
-- **Not yet (Phases 2–5, honestly pending):** Mermaid/Graphviz diagram
-  rendering + SVG/PNG export, charts from uploaded spreadsheets, HTML
-  preview sandbox + code execution workspace, Visual Speaking mode,
-  background job queue (endpoints are synchronous in Phase 1), artifact
+- **Phase 2a — Visual intelligence + file understanding (this round) ✅**
+  - Diagram engine: flowchart/ER/mind-map structured JSON → deterministic
+    SVG (layered layout, labelled arrows, legends via labels), validated.
+  - Chart engine: bar/line/pie data → deterministic SVG with axes,
+    value labels and data notes (user-supplied numbers honoured).
+  - File understanding: `POST /api/files/extract` (auth, 12 MB cap) reads
+    DOCX (mammoth), PDF (pdf-parse), XLSX (exceljs), PPTX (slide text),
+    ZIP (entry list + small text files), CSV/text/code — unsupported types
+    return a meaningful 415. Client: document picker (expo-document-picker)
+    in the + sheet Files tile, extracted text persisted on the message so
+    follow-ups keep document context. Live-verified on real artifacts:
+  DOCX/PDF/XLSX/ZIP extraction, diagram + chart SVG generation.
+- **Not yet (Phases 2b–5, honestly pending):** Mermaid/Graphviz rendering
+  alternatives + PNG export, charts from uploaded spreadsheets (data is
+  extracted; chart-from-file orchestration next), HTML preview sandbox +
+  code execution workspace, Visual Speaking mode, interactive simulations,
+  background job queue (endpoints are synchronous), artifact
   revision/versioning UI, file library screen, per-format quotas.
 
 ## UI additions (this round)

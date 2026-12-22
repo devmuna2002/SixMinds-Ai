@@ -352,6 +352,9 @@ const fileCases = [
   ['Create an Excel budget spreadsheet', 'spreadsheet'],
   ['Make a PowerPoint presentation on marketing', 'presentation'],
   ['Package this project into a ZIP', 'zip'],
+  ['Create a flowchart diagram of an online shopping system', 'diagram'],
+  ['Create a bar chart of monthly sales', 'chart'],
+  ['Explain visually how a database works', 'diagram'],
 ];
 for (const [text, kind] of fileCases) {
   const r = autoConfigureRequest(text, [], null, 'chat');

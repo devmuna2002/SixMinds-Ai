@@ -22,6 +22,8 @@
     "express-rate-limit": "^8.1.0",
     "helmet": "^8.1.0",
     "jszip": "^3.10.2",
+    "mammoth": "^1.13.1",
+    "pdf-parse": "^1.1.1",
     "pdfkit": "^0.21.0",
     "pptxgenjs": "^4.0.1"
   }
