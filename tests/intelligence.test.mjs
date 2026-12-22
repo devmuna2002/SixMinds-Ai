@@ -155,6 +155,25 @@ check('clarity', 'question about attached image still answered in chat',
 check('clarity', 'dangling +menu flier template asks for subject (image mode)',
   autoConfigureRequest('Design a 1080x1080 square flier for ', [], null, 'image').reason === 'incomplete_image_ask_subject');
 
+const vizHist = [
+  { role: 'user', text: 'Visualize what 2027 will look like' },
+  { role: 'assistant', text: 'In 2027, African cities could look vibrant and tech-driven with electric buses and rooftop gardens. Would you like me to generate this as a real JPG image?' },
+];
+const makeOne = autoConfigureRequest('make one', vizHist, null, 'chat');
+check('clarity', '"make one" after JPG offer generates (screenshot loop)', makeOne.action === 'image_generate' && /2027/.test(makeOne.prompt));
+const bareGenerate = autoConfigureRequest('generate', vizHist, null, 'chat');
+check('clarity', 'bare "generate" after offer generates with prior brief', bareGenerate.action === 'image_generate' && /2027/.test(bareGenerate.prompt));
+const redCar = autoConfigureRequest('generate a red car', vizHist, null, 'chat');
+check('clarity', '"generate a red car" uses the new subject', redCar.action === 'image_generate' && /red car/.test(redCar.prompt));
+const paraHist = [
+  { role: 'user', text: 'Visualize what 2027 will look like' },
+  { role: 'assistant', text: 'A cinematic, photorealistic vision of 2027 at dusk: a vibrant African city with electric buses gliding along clean streets, people checking AI assistants on their phones, rooftop gardens above lively buildings, warm shop lights and a glowing skyline.' },
+];
+const afterPara = autoConfigureRequest('generate', [...paraHist, { role: 'user', text: 'make one' }, { role: 'assistant', text: 'A cinematic, photorealistic vision of 2027 at dusk: a lively African city with electric buses gliding through clean streets, people using AI assistants on their phones, rooftop gardens, bustling shops, and a glowing skyline beneath a golden sunset.' }], null, 'chat');
+check('clarity', '"generate" after prompt-paragraph replies still generates original brief', afterPara.action === 'image_generate' && /2027/.test(afterPara.prompt));
+check('clarity', '"make a business plan" is NOT hijacked as image confirmation',
+  autoConfigureRequest('make a business plan', vizHist, null, 'chat').action !== 'image_generate');
+
 // ---------- Memory extraction / merge / selection ----------
 const memCases = [
   ["I'm building a property application called Hlala Link", 'Hlala Link'],

@@ -596,7 +596,7 @@ function lastContextualPrompt(history) {
     if (m.kind === 'image' && m.prompt) return String(m.prompt).trim();
     if (m.role === 'user' && m.text) {
       const t = String(m.text).trim();
-      if (t.length > 6 && !PICTURE_FORM_RE.test(t) && !/^(yes|yeah|yep|ok|okay|sure|go ahead|do it|please|thanks|hi|hello)$/i.test(t)) {
+      if (t.length > 6 && !PICTURE_FORM_RE.test(t) && !/^(yes|yeah|yep|ok|okay|sure|go ahead|go for it|do it|please|thanks|hi|hello|generate|make|create|render|draw|produce|make one|make it|generate it|create it|one|it)(\s+(it|one|this|that|please|now))?\s*$/i.test(t)) {
         return t;
       }
     }
@@ -1314,22 +1314,33 @@ export function autoConfigureRequest(text, history, attachment, currentMode) {
     }
   }
 
-  // 4c. If the previous assistant message offered/described a design and user says "yes / go ahead / do it"
-  if (Array.isArray(history) && history.length > 0 && /^(yes|yeah|yep|yup|ok|okay|sure|please|go ahead|do it|generate it|create it|make it)\b/i.test(raw)) {
+  // 4c. If the previous assistant message offered/described a design and user says "yes / go ahead / do it / make one / generate"
+  if (Array.isArray(history) && history.length > 0 && /^(yes|yeah|yep|yup|ok|okay|sure|please|go ahead|go for it|do it|sounds good|perfect|great|lets go|let's go|generate|create|make|render|draw|produce)\b/i.test(raw)) {
     const lastAssistant = [...history].reverse().find((m) => m && m.role === 'assistant' && m.kind !== 'error' && m.text);
     const designCtx = designContextFromHistory(history);
     const assistantSays = lastAssistant ? String(lastAssistant.text) : '';
-    const looksVisual = /\b(png|jpg|jpeg|image|picture|flyer|flier|poster|design)\b/i.test(assistantSays + ' ' + designCtx);
+    const prevContextRaw = designCtx || lastContextualPrompt(history);
+    const looksVisual = /\b(png|jpg|jpeg|image|picture|flyer|flier|poster|design)\b/i.test(assistantSays + ' ' + designCtx)
+      || (prevContextRaw && AMBIGUOUS_VISUAL_RE.test(prevContextRaw) && assistantSays.length > 80);
     if (lastAssistant && looksVisual) {
-      const prevContext = designCtx || lastContextualPrompt(history);
+      const prevContext = prevContextRaw;
       if (prevContext) {
-        return {
-          action: 'image_generate',
-          prompt: prevContext,
-          format,
-          askBeforeGenerating: false,
-          reason: 'confirmed_image_generation',
-        };
+        // If the confirmation itself carries a new subject ("generate a red
+        // car"), use the user's words; bare confirmations ("make one",
+        // "generate") use the brief from the conversation.
+        const remainder = raw.replace(/^(yes|yeah|yep|yup|ok|okay|sure|please|go ahead|go for it|do it|sounds good|perfect|great|lets go|let's go|generate|create|make|render|draw|produce)\b\s*(it|one|this|that|please|now)?\s*/i, '').trim();
+        const substantive = remainder.toLowerCase().match(/[a-z0-9]+/g)?.filter((w) => !['a', 'an', 'the', 'it', 'one', 'this', 'that', 'please', 'now'].includes(w)) || [];
+        // A substantive NON-image deliverable ("make a business plan") is not
+        // an image confirmation — let the normal routing handle it.
+        if (!/\b(plan|essay|email|code|document|spreadsheet|invoice|story|letter|resume|cv)\b/i.test(raw)) {
+          return {
+            action: 'image_generate',
+            prompt: substantive.length >= 2 ? raw : prevContext,
+            format,
+            askBeforeGenerating: false,
+            reason: 'confirmed_image_generation',
+          };
+        }
       }
     }
   }
