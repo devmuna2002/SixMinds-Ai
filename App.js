@@ -624,6 +624,7 @@ function AppShell() {
   // In-chat voice recording (bubbly inline UI, not the full voice screen)
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
   const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
   const [recSeconds, setRecSeconds] = useState(0);
   useEffect(() => {
     if (!recording) return;
@@ -638,12 +639,14 @@ function AppShell() {
         Alert.alert('Microphone permission', 'Allow microphone access so you can send voice messages.');
         return;
       }
+      // Show the recording UI immediately — don't wait on session setup.
+      setRecSeconds(0);
+      setRecording(true);
       await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
       await recorder.prepareToRecordAsync();
       recorder.record();
-      setRecSeconds(0);
-      setRecording(true);
     } catch (e) {
+      setRecording(false);
       Alert.alert('Recording unavailable', 'Could not start recording on this device.');
     }
   };
@@ -671,17 +674,21 @@ function AppShell() {
       return;
     }
     const secs = recSeconds;
+    setTranscribing(true);
     try {
       const persisted = await Ai.persistImageUri(uri);
       const ext = (String(persisted).match(/\.([a-z0-9]+)$/i) || [])[1] || 'm4a';
       const name = `voice-note-${Date.now()}.${ext}`;
       const transcript = await Ai.transcribeAudio(persisted, name);
       if (!transcript) {
+        setTranscribing(false);
         Alert.alert('No speech detected', 'I could not hear any words in that recording. Please try again.');
         return;
       }
+      setTranscribing(false);
       send(transcript, { voice: { uri: persisted, name, duration: secs } });
     } catch (e) {
+      setTranscribing(false);
       Alert.alert('Transcription failed', e && e.message ? e.message : 'Please try again.');
     }
   };
@@ -2204,22 +2211,32 @@ function AppShell() {
 
   const renderComposerPill = (placeholder, isHome = false) => {
     const hasText = !!input.trim() || !!attachment;
-    if (recording) {
+    if (recording || transcribing) {
       return (
         <View style={styles.recordingBar}>
-          <View style={styles.recordingDot} />
-          <Text style={styles.recordingTime}>{`${Math.floor(recSeconds / 60)}:${String(recSeconds % 60).padStart(2, '0')}`}</Text>
-          <View style={{ flex: 1, alignItems: 'flex-start' }}>
-            <RecordingBars />
-          </View>
-          <Pressable onPress={() => stopRecording(false)} hitSlop={10} accessibilityLabel="Discard recording" style={styles.recordingCancelBtn}>
-            <Ionicons name="trash-outline" size={20} color="#f87171" />
-          </Pressable>
-          <Pressable onPress={() => stopRecording(true)} onPressIn={sendBtnIn} onPressOut={sendBtnOut} accessibilityLabel="Send voice message" style={styles.recordingSendBtn}>
-            <Animated.View style={{ transform: [{ scale: sendBtnScale }] }}>
-              <Ionicons name="arrow-up" size={21} color="#ffffff" />
-            </Animated.View>
-          </Pressable>
+          {transcribing ? (
+            <>
+              <ActivityIndicator size="small" color="#60a5fa" />
+              <Text style={styles.recordingTime}>Transcribing…</Text>
+              <View style={{ flex: 1 }} />
+            </>
+          ) : (
+            <>
+              <View style={styles.recordingDot} />
+              <Text style={styles.recordingTime}>{`${Math.floor(recSeconds / 60)}:${String(recSeconds % 60).padStart(2, '0')}`}</Text>
+              <View style={{ flex: 1, alignItems: 'flex-start' }}>
+                <RecordingBars />
+              </View>
+              <Pressable onPress={() => stopRecording(false)} hitSlop={10} accessibilityLabel="Discard recording" style={styles.recordingCancelBtn}>
+                <Ionicons name="trash-outline" size={20} color="#f87171" />
+              </Pressable>
+              <Pressable onPress={() => stopRecording(true)} onPressIn={sendBtnIn} onPressOut={sendBtnOut} accessibilityLabel="Send voice message" style={styles.recordingSendBtn}>
+                <Animated.View style={{ transform: [{ scale: sendBtnScale }] }}>
+                  <Ionicons name="arrow-up" size={21} color="#ffffff" />
+                </Animated.View>
+              </Pressable>
+            </>
+          )}
         </View>
       );
     }
@@ -2240,6 +2257,7 @@ function AppShell() {
         {attachChip}
         <View style={[
           styles.composerPill,
+          { backgroundColor: uiTheme.card, borderColor: uiTheme.divider },
           !hasText && styles.composerPillCompact,
         ]}>
           <Pressable
@@ -6785,13 +6803,14 @@ const styles = StyleSheet.create({
   composerPill: {
     flexDirection: 'row',
     alignItems: 'flex-end',
-    backgroundColor: 'transparent',
+    backgroundColor: 'rgba(255,255,255,0.08)',
     borderRadius: 34,
     paddingHorizontal: 14,
     paddingVertical: 11,
     minHeight: 72,
     gap: 8,
-    borderWidth: 0,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.14)',
   },
   pillPlus: { width: 46, height: 46, borderRadius: 999, alignItems: 'center', justifyContent: 'center', marginBottom: 2 },
   pillInput: { flex: 1, fontSize: 17, lineHeight: 24, color: '#ffffff', paddingTop: 10, paddingBottom: 10, minHeight: 46, maxHeight: 160 },
@@ -6914,7 +6933,6 @@ const styles = StyleSheet.create({
   thinkRailLine: { width: 1.5, height: 22, backgroundColor: 'rgba(255,255,255,0.16)' },
   thinkSub: { flex: 1, fontSize: 15, color: '#d4d4d8', lineHeight: 21 },
   composerPillCompact: {
-    backgroundColor: 'transparent',
   },
   pillIdleBtn: {
     backgroundColor: '#363638',

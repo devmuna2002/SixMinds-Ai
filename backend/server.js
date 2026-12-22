@@ -1846,13 +1846,25 @@ app.post('/api/transcribe', auth, (req, res, next) => {
   try {
     const form = new FormData();
     form.append('file', new Blob([audioBuf], { type: audioMime }), audioName);
-    form.append('model', 'whisper-1');
-    const r = await fetch(OPENAI_BASE.replace(/\/$/, '') + '/v1/audio/transcriptions', {
+    const primaryModel = process.env.TRANSCRIBE_MODEL || 'gpt-4o-mini-transcribe';
+    form.append('model', primaryModel);
+    let r = await fetch(OPENAI_BASE.replace(/\/$/, '') + '/v1/audio/transcriptions', {
       method: 'POST',
       headers: { Authorization: `Bearer ${OPENAI_KEY}` },
       body: form,
       signal: AbortSignal.timeout(120000),
     });
+    if (!r.ok && primaryModel !== 'whisper-1') {
+      const form2 = new FormData();
+      form2.append('file', new Blob([audioBuf], { type: audioMime }), audioName);
+      form2.append('model', 'whisper-1');
+      r = await fetch(OPENAI_BASE.replace(/\/$/, '') + '/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${OPENAI_KEY}` },
+        body: form2,
+        signal: AbortSignal.timeout(120000),
+      });
+    }
     const d = await r.json().catch(() => ({}));
     if (!r.ok) return res.status(502).json({ error: (d.error && d.error.message) || `Transcription provider returned HTTP ${r.status}.` });
     res.json({ text: String(d.text || '').trim() });
