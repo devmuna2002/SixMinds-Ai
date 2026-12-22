@@ -1510,7 +1510,17 @@ export const FLYER_PRESETS = {
 };
 
 export function isFlyerPrompt(text) {
-  return /\b(fliers?|flyers?|poster|event|church|sunday|tgif|conference|seminar|speaker|service|program|worship|outreach|invite|invitation|summit|launch|promo|workshop|concert|webinar|greeting|announcement|business|corporate|company|brand|product|sale|shop|store|restaurant|expo)\b/i.test(String(text || ''));
+  // Judge only the user's actual request (ignore any appended memory suffix).
+  const t = String(text || '').split('\n\nKnown user')[0];
+  // Explicit design nouns always mean a designed graphic.
+  if (/\b(fliers?|flyers?|posters?|brochures?|banners?|business cards?|invitations?|logos?)\b/i.test(t)) return true;
+  // Photo/picture requests without design nouns are photographs, NOT fliers
+  // (e.g. "a picture of kids playing soccer", "product photo of a shoe").
+  if (/\b(photo|photograph|picture)\s+of\b/i.test(t)) return false;
+  // Otherwise require BOTH a design topic and a design intent verb.
+  const topic = /\b(church|sunday|tgif|conference|seminar|speaker|service|program|worship|outreach|summit|launch|promo|workshop|concert|webinar|greeting|announcement|announce|business|corporate|company|brand|product|sale|shop|store|restaurant|expo|advert\w*|promotion)\b/i.test(t);
+  const intent = /\b(design|create|make|generate|draw|render|advert\w*|promot\w+|announce\w*|invit\w+|graphic)\b/i.test(t);
+  return topic && intent;
 }
 
 function flyerWantsNoPhoto(t) {

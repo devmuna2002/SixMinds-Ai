@@ -1036,13 +1036,16 @@ function AppShell() {
         setBusyFor(convId, `creating ${route.format.toUpperCase()} · ${Ai.imageModelName(Ai.pickImageModel(route.prompt))}…`);
         // Brand awareness: previously established business/project facts
         // (e.g. "my company is BlueBrands, main colour sky blue") are
-        // appended so returning designs reuse the stored identity.
+        // appended ONLY for actual design requests — never for plain
+        // picture/photo generations (that turned soccer photos into fliers).
         let brandMemoryLine = '';
-        try {
-          const mems = await Ai.loadMemories();
-          const bits = (mems || []).filter((x) => ['business', 'project', 'preference'].includes(x.kind)).map((x) => x.text);
-          if (bits.length) brandMemoryLine = bits.slice(-4).join('; ');
-        } catch (e) {}
+        if (/\b(fliers?|flyers?|posters?|logos?|brochures?|banners?|business cards?|invitations?|branding)\b/i.test(route.prompt)) {
+          try {
+            const mems = await Ai.loadMemories();
+            const bits = (mems || []).filter((x) => ['business', 'project', 'preference'].includes(x.kind)).map((x) => x.text);
+            if (bits.length) brandMemoryLine = bits.slice(-4).join('; ');
+          } catch (e) {}
+        }
         const baseImgPrompt = site.text
           ? `${route.prompt}\n\nMANDATORY FACTS fetched live from ${site.urls.join(', ')} — use ONLY these real details for names, dates, times, venue, theme and contact info. Do NOT invent any detail that is not in this fetched text; omit missing details instead:\n${site.text.slice(0, 2200)}`
           : route.prompt;

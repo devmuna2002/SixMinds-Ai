@@ -334,6 +334,17 @@ check('prompt-cap', 'head (user brief) preserved', capped.startsWith('Design a c
 check('prompt-cap', 'tail (style guide) preserved', capped.endsWith('STYLEGUIDE-TAIL'));
 check('prompt-cap', 'short prompt untouched', capImagePrompt('a small bakery flier') === 'a small bakery flier');
 
+check('photo-vs-flier', 'soccer picture is NOT styled as a flier',
+  applyFlyerStyleGuide('generate a picture of kids playing soccer', { width: 768, height: 768 }) === 'generate a picture of kids playing soccer');
+check('photo-vs-flier', 'product photo is NOT styled as a flier',
+  applyFlyerStyleGuide('product photo of a red shoe', { width: 768, height: 768 }) === 'product photo of a red shoe');
+check('photo-vs-flier', 'soccer picture keeps plain photo dimensions (768)',
+  pickFlyerDimensions('generate a picture of kids playing soccer').width === 768);
+check('photo-vs-flier', 'flier mentioning a photo is still styled',
+  styled('Sunday flier with pastor photo').includes('PHOTO MODE:'));
+check('photo-vs-flier', 'movie poster request is still styled as design',
+  styled('Design a movie poster for kids playing soccer').includes('Photoshop-style'));
+
 // ---------- Report (quality scoring over deterministic engines) ----------
 console.log('\n===== LIX INTELLIGENCE EVALUATION =====');
 let scoreSum = 0;
