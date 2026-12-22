@@ -2312,6 +2312,7 @@ function AppShell() {
             placeholderTextColor={uiTheme.sub}
             multiline
             style={[styles.pillInput, { color: uiTheme.text }]}
+            onFocus={() => { if (recording) stopRecording(false); }}
             onSubmitEditing={(e) => { if (!e.nativeEvent.shiftKey) send(); }}
           />
           {hasText ? (
@@ -2374,7 +2375,7 @@ function AppShell() {
         />
         <SafeAreaView style={{ flex: 1 }} edges={['top', 'left', 'right', 'bottom']}>
           {homeTopBar}
-          <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1 }}>
+          <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
             <ScrollView contentContainerStyle={styles.homeScroll} keyboardShouldPersistTaps="handled">
               <View style={styles.homeHero}>
                 <LixSpark size={78} />
@@ -2931,7 +2932,7 @@ function AppShell() {
           onStop={() => stopBusy(activeId)}
         />
       ) : null}
-      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1 }}>
+      <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
         {chatTopBar}
         <ScrollView
           ref={chatScrollRef}
@@ -3390,7 +3391,7 @@ function AppShell() {
             </Pressable>
           </View>
 
-          <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1 }}>
+          <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
             <ScrollView
               contentContainerStyle={{ paddingBottom: 24, paddingTop: 10 }}
               showsVerticalScrollIndicator={false}
@@ -3838,7 +3839,7 @@ function AppShell() {
           </View>
 
           <KeyboardAvoidingView
-            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            behavior="padding"
             style={{ flex: 1 }}
             keyboardVerticalOffset={Platform.OS === 'ios' ? 8 : 0}
           >
@@ -6419,7 +6420,7 @@ function AuthView({ onBack, onDone, notice, initialTab }) {
           <View style={{ flex: 1 }} />
         </View>
 
-        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1 }}>
+        <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
           <ScrollView contentContainerStyle={styles.authModernScroll} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
             <View style={styles.authHero}>
               <LixSpark size={54} />
