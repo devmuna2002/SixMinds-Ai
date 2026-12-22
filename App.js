@@ -316,47 +316,43 @@ const fileBrandName = (fmt) => (FILE_BRANDS[String(fmt || '').toLowerCase()] || 
 // gradient, dotted-orbit loader, big headline, live percentage + subject.
 function RecordingBars({ level }) {
   const wave = useRef(new Animated.Value(0)).current;
-  const [hist, setHist] = useState([]);
+  const env = useRef(new Animated.Value(0.25)).current;
   const live = typeof level === 'number' && Number.isFinite(level);
+  // Smooth the real mic level with a spring (fast attack, gentle release)
+  // so bars glide with the voice instead of jumping between samples.
   useEffect(() => {
-    if (live) setHist((h) => [...h.slice(-17), level]);
-  }, [level, live]);
+    if (!live) return;
+    const norm = Math.max(0.05, Math.min(1, (level + 60) / 60));
+    Animated.spring(env, { toValue: norm, useNativeDriver: true, friction: 6, tension: 140, speed: 24 }).start();
+  }, [level, live, env]);
   useEffect(() => {
-    if (live) return;
     const loop = Animated.loop(
-      Animated.timing(wave, { toValue: 4, duration: 900, easing: Easing.linear, useNativeDriver: true })
+      Animated.timing(wave, { toValue: 6.3, duration: 1250, easing: Easing.linear, useNativeDriver: true })
     );
     loop.start();
     return () => loop.stop();
-  }, [wave, live]);
-  if (live) {
-    const arr = [...hist];
-    while (arr.length < 18) arr.unshift(-60);
-    return (
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, height: 22 }}>
-        {arr.slice(-18).map((db, i) => {
-          const norm = Math.max(0.08, Math.min(1, (db + 60) / 60));
-          return <View key={i} style={{ width: 4, height: Math.round(4 + norm * 17), borderRadius: 2, backgroundColor: '#60a5fa' }} />;
-        })}
-      </View>
-    );
-  }
+  }, [wave]);
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, height: 22 }}>
-      {[0, 1, 2, 3, 4].map((i) => (
-        <Animated.View
-          key={i}
-          style={{
-            width: 4,
-            height: 18,
-            borderRadius: 2,
-            backgroundColor: '#60a5fa',
-            transform: [{
-              scaleY: wave.interpolate({ inputRange: [i - 0.8, i, i + 0.8], outputRange: [0.35, 1, 0.35], extrapolate: 'clamp' }),
-            }],
-          }}
-        />
-      ))}
+      {Array.from({ length: 18 }, (_, i) => {
+        const osc = wave.interpolate({
+          inputRange: [i * 0.35 - 0.8, i * 0.35, i * 0.35 + 0.8],
+          outputRange: [0.35, 1, 0.35],
+          extrapolate: 'clamp',
+        });
+        return (
+          <Animated.View
+            key={i}
+            style={{
+              width: 4,
+              height: 18,
+              borderRadius: 2,
+              backgroundColor: '#60a5fa',
+              transform: [{ scaleY: live ? Animated.multiply(env, osc) : osc }],
+            }}
+          />
+        );
+      })}
     </View>
   );
 }
@@ -405,13 +401,8 @@ function VoiceBubble({ uri, durationSec, transcript, peaks, light = false }) {
         </View>
         <Text style={{ fontSize: 12.5, color: light ? '#52525b' : '#a1a1aa' }}>{fmt(status.currentTime || dur)}</Text>
       </View>
-      {transcript ? (
+      {!!transcript && (
         <Text style={{ fontSize: 15, lineHeight: 21, color: light ? '#27272a' : '#f4f4f5', marginTop: 8, textAlign: 'right' }}>{transcript}</Text>
-      ) : (
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8, justifyContent: 'flex-end' }}>
-          <ActivityIndicator size="small" color="#60a5fa" />
-          <Text style={{ fontSize: 13, color: light ? '#52525b' : '#a1a1aa' }}>Transcribing…</Text>
-        </View>
       )}
     </View>
   );
@@ -651,6 +642,10 @@ function AppShell() {
   const sendBtnScale = useRef(new Animated.Value(1)).current;
   const sendBtnIn = () => Animated.spring(sendBtnScale, { toValue: 0.8, useNativeDriver: true, speed: 50, bounciness: 0 }).start();
   const sendBtnOut = () => Animated.spring(sendBtnScale, { toValue: 1, friction: 5, tension: 160, useNativeDriver: true }).start();
+  const recBarAnim = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.spring(recBarAnim, { toValue: recording ? 1 : 0, useNativeDriver: true, friction: 7, tension: 110 }).start();
+  }, [recording, recBarAnim]);
   // In-chat voice recording (bubbly inline UI, not the full voice screen)
   const meterHistRef = useRef([]);
   const [meterLevel, setMeterLevel] = useState(null);
@@ -1308,7 +1303,6 @@ function AppShell() {
       // Transcribe now and patch the transcript onto the message, then
       // route/respond exactly like a typed message.
       if (o.voice && !text) {
-        setBusyFor(convId, 'Transcribing…');
         const transcript = await Ai.transcribeAudio(o.voice.uri, o.voice.name, signal);
         if (!transcript) throw new Error('No speech detected in that voice message. Please try again.');
         text = transcript;
@@ -2265,7 +2259,7 @@ function AppShell() {
     const hasText = !!input.trim() || !!attachment;
     if (recording) {
       return (
-        <View style={styles.recordingBar}>
+        <Animated.View style={[styles.recordingBar, { opacity: recBarAnim, transform: [{ translateY: recBarAnim.interpolate({ inputRange: [0, 1], outputRange: [10, 0] }) }, { scale: recBarAnim.interpolate({ inputRange: [0, 1], outputRange: [0.97, 1] }) }] }]}>
           <View style={styles.recordingDot} />
           <Text style={styles.recordingTime}>{`${Math.floor(recSeconds / 60)}:${String(recSeconds % 60).padStart(2, '0')}`}</Text>
           <View style={{ flex: 1, alignItems: 'flex-start' }}>
@@ -2279,7 +2273,7 @@ function AppShell() {
               <Ionicons name="arrow-up" size={21} color="#ffffff" />
             </Animated.View>
           </Pressable>
-        </View>
+        </Animated.View>
       );
     }
     return (
@@ -2774,7 +2768,7 @@ function AppShell() {
         })() : (
           <>
             {!!m.artifacts && m.artifacts.length ? m.artifacts.map((art) => (
-              <View key={art.id} style={{ gap: 10, marginBottom: 12, maxWidth: 460 }}>
+              <FadeInMessage key={art.id} style={{ gap: 10, marginBottom: 12, maxWidth: 460 }}>
                 <View
                   style={{
                     backgroundColor: isLightTheme ? '#ffffff' : '#17171a',
@@ -2853,7 +2847,7 @@ function AppShell() {
                     ))}
                   </View>
                 )}
-              </View>
+              </FadeInMessage>
             )) : null}
             {!!m.images && m.images.length > 0 && renderImageTool(m)}
             {(m.text || m.streaming) && (
