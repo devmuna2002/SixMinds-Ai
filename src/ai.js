@@ -27,6 +27,12 @@ function getChatModel() { return CHAT_MODEL; }
 
 
 const SERVER_PORT = 3001;
+// Hosted canonical server (Vercel) — backed by the same Supabase database
+// as the website and desktop app. Used as a discovery fallback whenever no
+// local server answers (app used away from the dev PC, standalone builds),
+// so the mobile app is on the same accounts/plans/chats from anywhere.
+// A local `node server.js` on the Wi-Fi still wins when it is running.
+const CLOUD_API_URL = 'https://bluebrands-vercel-fixed.vercel.app';
 
 function cleanUrl(u) { return String(u || '').trim().replace(/\/+$/, ''); }
 
@@ -60,6 +66,8 @@ function autoDetectDevBase() {
 //   3. auto-detected computer address (Expo Go / dev build on the same Wi-Fi)
 //   4. emulator / web defaults
 // Anything typed in Settings -> Server address overrides all of these.
+// Discovery additionally falls back to the hosted server (CLOUD_API_URL)
+// when no local address answers — same Supabase database as web + desktop.
 export function defaultBaseUrl() {
   if (process.env.EXPO_PUBLIC_API_URL) return cleanUrl(process.env.EXPO_PUBLIC_API_URL);
   const C = expoConstants();
@@ -81,13 +89,14 @@ const state = {
 // AUTO-CONNECT
 // LIX finds its own server — no address typing:
 //   1. tries the address it already has / used last time / Expo's dev host
-//   2. otherwise scans your Wi-Fi (the phone's /24 network) for the server on
+//   2. otherwise tries the hosted canonical server (CLOUD_API_URL)
+//   3. otherwise scans your Wi-Fi (the phone's /24 network) for the server on
 //      port 3001 and remembers where it was found
-//   3. re-checks whenever the app comes back to the foreground, the Wi-Fi
+//   4. re-checks whenever the app comes back to the foreground, the Wi-Fi
 //      changes, or a request fails — and retries that request automatically.
 // ======================================================================
 const NO_SERVER_HINT =
-  'LIX looked for its server on your Wi-Fi but could not find it. Start server.js on your computer (it must listen on 0.0.0.0, port 3001) and keep your phone and computer on the same Wi-Fi.';
+  'LIX could not reach its server on your Wi-Fi or the hosted server. Check your internet connection, or start server.js on your computer (0.0.0.0, port 3001) and keep your phone and computer on the same Wi-Fi.';
 const LAST_KEY = 'lix_last_server';
 const listeners = new Set();
 const net = { status: 'idle' }; // idle | searching | online | offline
@@ -181,6 +190,14 @@ async function runDiscovery() {
   const hits = await Promise.all(list.map((u) => probe(u, 1500, false)));
   const i = hits.findIndex(Boolean);
   if (i >= 0) return list[i];
+
+  // No local server answered — fall back to the hosted canonical server
+  // (same Supabase database as website + desktop). Longer timeout: it is
+  // a real HTTPS round-trip, unlike the LAN probes above. Skipped when the
+  // user explicitly forced an address via .env / app.json / Settings.
+  const forced = cleanUrl(process.env.EXPO_PUBLIC_API_URL)
+    || cleanUrl(C && C.expoConfig && C.expoConfig.extra && C.expoConfig.extra.apiUrl);
+  if ((!forced || forced === CLOUD_API_URL) && (await probe(CLOUD_API_URL, 4000, false))) return CLOUD_API_URL;
 
   if (Platform.OS === 'web') return null;
   if (/^https:/i.test(state.base)) return null; // hosted server: nothing to scan for
