@@ -417,6 +417,10 @@ check('file-generation', '"Design a CV for a teacher" -> document file',
   autoConfigureRequest('Design a CV for a teacher', [], null, 'chat').kind === 'document');
 check('file-generation', '"turn this into a Word document" after content -> document file',
   autoConfigureRequest('turn this into a Word document', cvHist, null, 'chat').kind === 'document');
+check('file-generation', '"visualize this spreadsheet" -> file_generate/chart',
+  autoConfigureRequest('visualize this spreadsheet', [], null, 'chat').kind === 'chart');
+check('file-generation', '"plot the csv data" -> file_generate/chart',
+  autoConfigureRequest('plot the csv data', [], null, 'chat').kind === 'chart');
 
 // ---------- Report (quality scoring over deterministic engines) ----------
 console.log('\n===== LIX INTELLIGENCE EVALUATION =====');

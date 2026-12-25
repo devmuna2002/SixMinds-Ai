@@ -1,3 +1,10 @@
+/* RETIRED — DO NOT RUN. The canonical backend is now /server.js at the
+   repo root: website + CODEXIS desktop + this mobile app share ONE
+   database (data/db.json), ONE plan catalog and ONE Paynow method set
+   (EcoCash / OneMoney / InnBucks / Card / Zimswitch). This Express +
+   SQLite server has a separate database and would split accounts and
+   payments again. Kept for reference only. Migration of its data was
+   done by tools/migrate-lix-to-canonical.js. */
 import dotenv from 'dotenv';
 import express from 'express';
 import cors from 'cors';
@@ -9,7 +16,7 @@ import { randomBytes, randomUUID, createHash, createCipheriv, createDecipheriv, 
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { Document, Packer, Paragraph, TextRun, HeadingLevel, Table, TableRow, TableCell, WidthType, AlignmentType, PageNumber, TableOfContents, BorderStyle, Header, Footer } from 'docx';
+import { Document, Packer, Paragraph, TextRun, HeadingLevel, Table, TableRow, TableCell, WidthType, AlignmentType, PageNumber, TableOfContents, BorderStyle, Header, Footer, PageOrientation } from 'docx';
 import PDFDocument from 'pdfkit';
 import ExcelJS from 'exceljs';
 import PptxGenJS from 'pptxgenjs';
@@ -108,6 +115,7 @@ CREATE TABLE IF NOT EXISTS connector_oauth_states (
 try { db.exec('ALTER TABLE connector_oauth_states ADD COLUMN code_verifier TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN avatar_data TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN plan_expires_at TEXT'); } catch {}
+try { db.exec('ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0'); } catch {}
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS paynow_orders (
@@ -212,6 +220,57 @@ if (!db.prepare("SELECT 1 FROM app_meta WHERE key='free_default_migrated'").get(
   db.prepare("UPDATE users SET plan='free' WHERE plan='starter'").run();
   db.prepare("INSERT INTO app_meta(key,value) VALUES('free_default_migrated','1')").run();
 }
+
+// Autonomous intelligence increment 1: structured knowledge, feedback and
+// improvement tasks. Personal rows are owner-only; shared rows are only
+// readable by others once an admin verifies them (verification_status).
+db.exec(`
+CREATE TABLE IF NOT EXISTS knowledge_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  scope TEXT NOT NULL DEFAULT 'personal' CHECK(scope IN ('personal','shared','system')),
+  category TEXT NOT NULL,
+  original_text TEXT NOT NULL,
+  normalized_text TEXT NOT NULL,
+  topic_key TEXT NOT NULL DEFAULT '',
+  source_type TEXT NOT NULL DEFAULT 'conversation',
+  source_ref TEXT,
+  confidence REAL NOT NULL DEFAULT 0.5,
+  verification_status TEXT NOT NULL DEFAULT 'unverified' CHECK(verification_status IN ('unverified','verified','pending_review','rejected','superseded')),
+  version INTEGER NOT NULL DEFAULT 1,
+  supersedes_id INTEGER REFERENCES knowledge_items(id) ON DELETE SET NULL,
+  use_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(user_id, scope, normalized_text)
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_user ON knowledge_items(user_id, verification_status);
+CREATE INDEX IF NOT EXISTS idx_knowledge_scope_status ON knowledge_items(scope, verification_status);
+CREATE TABLE IF NOT EXISTS feedback_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  conversation_id TEXT,
+  message_id TEXT,
+  rating INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT 'rating' CHECK(kind IN ('rating','correct','teach','confirm','report_problem')),
+  explanation TEXT,
+  knowledge_id INTEGER REFERENCES knowledge_items(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_user ON feedback_events(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_feedback_kind ON feedback_events(kind, created_at DESC);
+CREATE TABLE IF NOT EXISTS improvement_tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  weakness_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  evidence TEXT,
+  status TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed','approved','rejected','done')),
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON improvement_tasks(status, created_at DESC);
+`);
 
 
 const PLAN_LIMITS = {
@@ -379,7 +438,7 @@ function requireAdmin(req, res, next) {
 }
 const hashToken = (token) => createHash('sha256').update(token).digest('hex');
 const today = () => new Date().toISOString().slice(0, 10);
-const safeUser = (u) => ({ id: u.id, name: u.name, email: u.email, plan: effectivePlan(u), planExpiresAt: effectivePlan(u) === 'free' ? null : (u.plan_expires_at || null), avatarData: u.avatar_data || null, createdAt: u.created_at });
+const safeUser = (u) => ({ id: u.id, name: u.name, email: u.email, plan: effectivePlan(u), planExpiresAt: effectivePlan(u) === 'free' ? null : (u.plan_expires_at || null), avatarData: u.avatar_data || null, createdAt: u.created_at, isAdmin: ADMIN_EMAILS.has(String(u.email || '').toLowerCase()) });
 
 app.disable('x-powered-by');
 app.use((req, res, next) => {
@@ -637,7 +696,7 @@ async function proxyAI(req, res, { target = 'gen', path: requestedPath } = {}) {
   try {
     const init = { method: req.method, headers: providerHeaders(req, apiKey), signal: controller.signal };
     if (req.method !== 'GET' && req.method !== 'HEAD') init.body = JSON.stringify(requestBody);
-    const upstream = await fetch(url, init);
+    const upstream = await fetchWithRetry(url, init, { retries: isImage ? 1 : 2, baseDelayMs: 600 });
     if (!upstream.ok) {
       db.prepare('UPDATE usage SET count=MAX(0,count-1) WHERE user_id=? AND day=? AND kind=?').run(req.user.id, today(), kind);
     }
@@ -953,12 +1012,36 @@ CREATE TABLE IF NOT EXISTS artifacts (
   file_size INTEGER NOT NULL, validation_status TEXT, created_at TEXT NOT NULL
 );`);
 
+const RETRYABLE_UPSTREAM_STATUS = new Set([429, 502, 503, 504]);
+
+async function fetchWithRetry(url, init = {}, { retries = 2, baseDelayMs = 500 } = {}) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (init.signal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+    try {
+      const res = await fetch(url, init);
+      if (!RETRYABLE_UPSTREAM_STATUS.has(res.status) || attempt === retries) return res;
+      const retryAfterSec = Number(res.headers.get('retry-after'));
+      const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+        ? Math.min(retryAfterSec * 1000, 5000)
+        : baseDelayMs * (2 ** attempt) + Math.floor(Math.random() * 150);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    } catch (err) {
+      lastErr = err;
+      if (err?.name === 'AbortError' || attempt === retries) throw err;
+      const waitMs = baseDelayMs * (2 ** attempt) + Math.floor(Math.random() * 150);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+  }
+  throw lastErr || new Error('Upstream request failed');
+}
+
 async function callChatJson(system, userText, maxTokens = 3072) {
   const useOpenAI = (PRIMARY_AI_PROVIDER === 'openai' || !!OPENAI_KEY) && !!OPENAI_KEY;
   const apiKey = useOpenAI ? OPENAI_KEY : POLLINATIONS_KEY;
   if (!apiKey) throw new Error('AI provider is not configured on the server.');
   const base = useOpenAI ? OPENAI_BASE : POLLINATIONS_BASE;
-  const r = await fetch(base.replace(/\/$/, '') + '/v1/chat/completions', {
+  const r = await fetchWithRetry(base.replace(/\/$/, '') + '/v1/chat/completions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({
@@ -1072,15 +1155,35 @@ async function buildDocx(content) {
     }
     if (sec.table && Array.isArray(sec.table.headers) && sec.table.headers.length) {
       const headers = sec.table.headers.map(String);
+      const colWidths = Array.isArray(sec.table.colWidths) && sec.table.colWidths.length === headers.length ? sec.table.colWidths : null;
       const allRows = [headers, ...(sec.table.rows || []).map((r) => headers.map((_, ci) => String((r && r[ci]) ?? '')))];
+      const cellParagraphs = (text, isHeader) => {
+        const lines = String(text || '').split('\n');
+        return lines.map((ln, li) => {
+          const isSubLabel = !isHeader && /^(ASSUMED KNOWLEDGE|INTRODUCTION|STEP \d+|CONCLUSION|Week \d+|L\s*\d+(?:\s*&\s*\d+)?|\d{2}\/\d{2}\/\d{2})$/i.test(ln.trim());
+          return new Paragraph({
+            children: [new TextRun({
+              text: ln,
+              bold: isHeader || isSubLabel,
+              size: isHeader ? 19 : 18,
+              font: 'Calibri',
+              color: isHeader ? '1E3A8A' : '111827',
+            })],
+            spacing: { after: li === lines.length - 1 ? 40 : 24, line: 240 },
+          });
+        });
+      };
       children.push(new Table({
         width: { size: 100, type: WidthType.PERCENTAGE },
         borders: tableBorders,
         rows: allRows.map((r, ri) => new TableRow({
           tableHeader: ri === 0,
-          children: r.map((cell) => new TableCell({
+          cantSplit: ri > 0,
+          children: r.map((cell, ci) => new TableCell({
+            width: colWidths ? { size: colWidths[ci], type: WidthType.PERCENTAGE } : undefined,
             shading: ri === 0 ? { fill: 'DBEAFE' } : (ri % 2 === 0 ? { fill: 'F8FAFC' } : undefined),
-            children: [new Paragraph({ children: [new TextRun({ text: cell, bold: ri === 0, size: 20, font: 'Calibri', color: ri === 0 ? '1E3A8A' : '111827' })], spacing: { after: 40 } })],
+            margins: { top: 80, bottom: 80, left: 100, right: 100 },
+            children: cellParagraphs(cell, ri === 0),
           })),
         })),
       }));
@@ -1100,7 +1203,10 @@ async function buildDocx(content) {
     sections: [{
       properties: {
         titlePage: true,
-        page: { margin: { top: 1134, bottom: 1134, left: 1276, right: 1276 } },
+        page: {
+          size: content.landscape ? { orientation: PageOrientation.LANDSCAPE } : undefined,
+          margin: content.landscape ? { top: 720, bottom: 720, left: 720, right: 720 } : { top: 1134, bottom: 1134, left: 1276, right: 1276 },
+        },
       },
       headers: {
         default: new Header({
@@ -1132,7 +1238,8 @@ async function buildDocx(content) {
 function buildPdf(content) {
   return new Promise((resolve, reject) => {
     try {
-      const doc = new PDFDocument({ size: 'A4', margin: 56, bufferPages: true });
+      const margin = content.landscape ? 40 : 56;
+      const doc = new PDFDocument({ size: 'A4', layout: content.landscape ? 'landscape' : 'portrait', margin, bufferPages: true });
       const chunks = [];
       doc.on('data', (c) => chunks.push(c));
       doc.on('end', () => resolve(Buffer.concat(chunks)));
@@ -1141,17 +1248,19 @@ function buildPdf(content) {
       const INK = '#111827';
       const GREY = '#64748b';
       const BODY = '#222222';
+      const pageBottom = () => doc.page.height - margin - 24;
+      const usable = doc.page.width - margin * 2;
       const sections = Array.isArray(content.sections) ? content.sections : [];
       let manualPage = 1;
       const newPage = () => { doc.addPage(); manualPage++; };
       // Cover page
-      doc.moveDown(7);
+      doc.moveDown(content.landscape ? 4 : 7);
       if (content.title) {
-        doc.font('Helvetica-Bold').fontSize(28).fillColor(BLUE).text(String(content.title), { align: 'center' });
+        doc.font('Helvetica-Bold').fontSize(26).fillColor(BLUE).text(String(content.title), { align: 'center' });
         doc.moveDown(0.6);
       }
       if (content.subtitle) {
-        doc.font('Helvetica').fontSize(15).fillColor(GREY).text(String(content.subtitle), { align: 'center' });
+        doc.font('Helvetica').fontSize(14).fillColor(GREY).text(String(content.subtitle), { align: 'center' });
         doc.moveDown(0.5);
       }
       const cx = doc.page.width / 2;
@@ -1174,45 +1283,61 @@ function buildPdf(content) {
       const headingPages = [];
       sections.forEach((sec, si) => {
         if (sec.heading) {
-          if (doc.y > 700) newPage();
+          if (doc.y > pageBottom() - 60) newPage();
           headingPages[si] = manualPage;
-          doc.font('Helvetica-Bold').fontSize(16).fillColor(BLUE).text(String(sec.heading));
+          doc.font('Helvetica-Bold').fontSize(15).fillColor(BLUE).text(String(sec.heading));
           const hy = doc.y + 3;
-          doc.strokeColor('#93c5fd').lineWidth(1.2).moveTo(56, hy).lineTo(doc.page.width - 56, hy).stroke();
+          doc.strokeColor('#93c5fd').lineWidth(1.2).moveTo(margin, hy).lineTo(doc.page.width - margin, hy).stroke();
           doc.moveDown(0.55);
         }
         for (const p of sec.paragraphs || []) {
-          if (doc.y > 740) newPage();
-          doc.font('Helvetica').fontSize(11).fillColor(BODY).text(String(p), { align: 'justify', lineGap: 5 });
-          doc.moveDown(0.5);
+          if (doc.y > pageBottom() - 30) newPage();
+          doc.font('Helvetica').fontSize(10.5).fillColor(BODY).text(String(p), { align: 'justify', lineGap: 4 });
+          doc.moveDown(0.45);
         }
         for (const b of sec.bullets || []) {
-          if (doc.y > 740) newPage();
-          doc.font('Helvetica').fontSize(11).fillColor(BODY).text('\u2022  ' + String(b), { indent: 14, lineGap: 3 });
-          doc.moveDown(0.3);
+          if (doc.y > pageBottom() - 24) newPage();
+          doc.font('Helvetica').fontSize(10.5).fillColor(BODY).text('\u2022  ' + String(b), { indent: 14, lineGap: 3 });
+          doc.moveDown(0.28);
         }
         if (sec.table && Array.isArray(sec.table.headers) && sec.table.headers.length) {
           const headers = sec.table.headers.map(String);
           const cols = headers.length;
-          const usable = doc.page.width - 112;
-          const colW = usable / cols;
-          const allRows = [headers, ...(sec.table.rows || [])];
-          allRows.forEach((r, ri) => {
-            if (doc.y > 725) newPage();
+          const pcts = Array.isArray(sec.table.colWidths) && sec.table.colWidths.length === cols ? sec.table.colWidths : null;
+          const colWidthsPx = pcts ? pcts.map((p) => (usable * p) / 100) : Array(cols).fill(usable / cols);
+          const colOffsets = [];
+          let accX = margin;
+          for (let ci = 0; ci < cols; ci++) { colOffsets.push(accX); accX += colWidthsPx[ci]; }
+
+          const drawTableRow = (r, isHeader, rowIdx) => {
+            const fontSize = isHeader ? 9 : 8.5;
+            doc.font(isHeader ? 'Helvetica-Bold' : 'Helvetica').fontSize(fontSize);
+            const heights = headers.map((_, ci) => {
+              const txt = String((r && r[ci]) ?? '');
+              return doc.heightOfString(txt, { width: Math.max(20, colWidthsPx[ci] - 10), lineGap: 2 });
+            });
+            const rowH = Math.max(22, Math.min(pageBottom() - margin - 24, Math.max(...heights) + 12));
+            if (doc.y + rowH > pageBottom()) {
+              newPage();
+              if (!isHeader) drawTableRow(headers, true, 0);
+            }
             const y = doc.y;
-            if (ri === 0) doc.rect(56, y, usable, 24).fill('#dbeafe');
-            else if (ri % 2 === 0) doc.rect(56, y, usable, 24).fill('#f8fafc');
-            doc.strokeColor('#cbd5e1').lineWidth(0.5).rect(56, y, usable, 24).stroke();
+            if (isHeader) doc.rect(margin, y, usable, rowH).fill('#dbeafe');
+            else if (rowIdx % 2 === 0) doc.rect(margin, y, usable, rowH).fill('#f8fafc');
+            doc.strokeColor('#cbd5e1').lineWidth(0.5).rect(margin, y, usable, rowH).stroke();
             headers.forEach((_, ci) => {
               if (ci > 0) {
-                doc.strokeColor('#e2e8f0').moveTo(56 + colW * ci, y).lineTo(56 + colW * ci, y + 24).stroke();
+                doc.strokeColor('#e2e8f0').moveTo(colOffsets[ci], y).lineTo(colOffsets[ci], y + rowH).stroke();
               }
-              doc.font(ri === 0 ? 'Helvetica-Bold' : 'Helvetica').fontSize(10).fillColor(ri === 0 ? '#1e3a8a' : INK)
-                .text(String((r && r[ci]) ?? '').slice(0, 60), 56 + ci * colW + 6, y + 7, { width: colW - 12, lineBreak: false, ellipsis: true });
+              doc.font(isHeader ? 'Helvetica-Bold' : 'Helvetica').fontSize(fontSize).fillColor(isHeader ? '#1e3a8a' : INK)
+                .text(String((r && r[ci]) ?? ''), colOffsets[ci] + 5, y + 6, { width: Math.max(20, colWidthsPx[ci] - 10), height: rowH - 8, lineGap: 2 });
             });
-            doc.y = y + 24;
-            doc.x = 56;
-          });
+            doc.y = y + rowH;
+            doc.x = margin;
+          };
+
+          drawTableRow(headers, true, 0);
+          (sec.table.rows || []).forEach((r, ri) => drawTableRow(r, false, ri + 1));
           doc.moveDown(0.8);
         }
         doc.moveDown(0.4);
@@ -1220,8 +1345,8 @@ function buildPdf(content) {
       // Fill the contents page now that heading pages are known
       if (tocPageIndex >= 0) {
         doc.switchToPage(tocPageIndex);
-        doc.y = 56 + 44;
-        doc.x = 56;
+        doc.y = margin + 44;
+        doc.x = margin;
         sections.forEach((sec, si) => {
           if (!sec.heading) return;
           doc.font('Helvetica').fontSize(12).fillColor(INK).text(`${si + 1}.  ${sec.heading}`, { continued: true });
@@ -1234,9 +1359,9 @@ function buildPdf(content) {
       for (let i = 1; i < range.start + range.count; i++) {
         doc.switchToPage(i);
         if (content.title) {
-          doc.font('Helvetica').fontSize(9).fillColor(GREY).text(String(content.title).slice(0, 70), 56, 30, { align: 'right', width: doc.page.width - 112, lineBreak: false });
+          doc.font('Helvetica').fontSize(8.5).fillColor(GREY).text(String(content.title).slice(0, 85), margin, 22, { align: 'right', width: usable, lineBreak: false });
         }
-        doc.font('Helvetica').fontSize(9).fillColor(GREY).text(`Page ${i + 1} of ${range.count}`, 56, doc.page.height - 44, { align: 'center', width: doc.page.width - 112, lineBreak: false });
+        doc.font('Helvetica').fontSize(8.5).fillColor(GREY).text(`Page ${i + 1} of ${range.count}`, margin, doc.page.height - 32, { align: 'center', width: usable, lineBreak: false });
       }
       doc.end();
     } catch (e) {
@@ -1445,15 +1570,15 @@ function artifactView(row) {
 app.post('/api/generate/:kind', auth, async (req, res) => {
   const kind = String(req.params.kind || '').toLowerCase();
   if (!GEN_BUILDERS[kind]) return res.status(404).json({ success: false, error: 'Unknown generation kind.' });
+  const prompt = String(req.body?.prompt || '').trim().slice(0, 4000);
+  const context = String(req.body?.context || '').slice(0, 6000);
+  if (prompt.length < 3) return res.status(400).json({ success: false, error: 'Describe what file to create.' });
   if (!requireConfiguredKey(res)) return;
   if (!checkSpendingGuards(req.user, res)) return;
   const quota = reserveUsage(req.user, 'chat');
   if (!quota.ok) {
     return res.status(429).set('X-Usage-Limit', '1').json({ success: false, error: 'Daily limit reached. Upgrade your plan for more generations.', limit: quota.limit, planLabel: quota.planLabel });
   }
-  const prompt = String(req.body?.prompt || '').trim().slice(0, 4000);
-  const context = String(req.body?.context || '').slice(0, 6000);
-  if (prompt.length < 3) return res.status(400).json({ success: false, error: 'Describe what file to create.' });
   const jobId = 'job_' + randomUUID().slice(0, 12);
   const artId = 'art_' + randomUUID().slice(0, 12);
   const nowIso = new Date().toISOString();
@@ -1804,9 +1929,18 @@ async function extractUploadedFile(filename, buf) {
 }
 
 app.post('/api/files/extract', auth, async (req, res) => {
-  const filename = String(req.body?.filename || 'file').slice(0, 200);
-  const dataUri = String(req.body?.dataUri || '');
-  const m = dataUri.match(/^data:[^;,]+;base64,([\s\S]*)$/);
+  if (!req.body || typeof req.body !== 'object') {
+    return res.status(400).json({ error: 'Invalid request payload.' });
+  }
+  const rawName = typeof req.body.filename === 'string' ? req.body.filename : 'file';
+  const filename = (path.basename(rawName).replace(/[\x00-\x1f<>:"/\\|?*]+/g, '_') || 'file').slice(0, 200);
+  if (typeof req.body.dataUri !== 'string' || !req.body.dataUri) {
+    return res.status(400).json({ error: 'Expected base64 file content (data URI).' });
+  }
+  if (req.body.dataUri.length > 17 * 1024 * 1024) {
+    return res.status(413).json({ error: 'File is too large (max 12 MB).' });
+  }
+  const m = req.body.dataUri.match(/^data:[^;,]+;base64,([A-Za-z0-9+/=\s]+)$/);
   if (!m) return res.status(400).json({ error: 'Expected base64 file content (data URI).' });
   const buf = Buffer.from(m[1], 'base64');
   if (!buf.length) return res.status(400).json({ error: 'The attached file is empty.' });
@@ -1976,8 +2110,67 @@ function eduTopicsContext(edu) {
   }
 }
 
+function computeSchemeWeekDates({ term, year, startDate, weeksCount = 12 } = {}) {
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const fmt = (d) => `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}/${String(d.getFullYear()).slice(-2)}`;
+  const nthFridayOfMonth = (y, monthIdx, nth) => {
+    const d = new Date(Date.UTC(y, monthIdx, 1));
+    let count = 0;
+    while (d.getUTCMonth() === monthIdx) {
+      if (d.getUTCDay() === 5) {
+        count++;
+        if (count === nth) return d;
+      }
+      d.setUTCDate(d.getUTCDate() + 1);
+    }
+    return new Date(Date.UTC(y, monthIdx, 1));
+  };
+
+  let firstFriday = null;
+  if (startDate) {
+    const s = String(startDate).trim();
+    const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    const dmy = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+    if (iso) firstFriday = new Date(Date.UTC(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3])));
+    else if (dmy) {
+      const yy = Number(dmy[3]) < 100 ? 2000 + Number(dmy[3]) : Number(dmy[3]);
+      firstFriday = new Date(Date.UTC(yy, Number(dmy[2]) - 1, Number(dmy[1])));
+    }
+    if (firstFriday && !Number.isNaN(firstFriday.getTime())) {
+      const day = firstFriday.getUTCDay();
+      const diffToFri = (5 - day + 7) % 7;
+      firstFriday.setUTCDate(firstFriday.getUTCDate() + diffToFri);
+    } else {
+      firstFriday = null;
+    }
+  }
+
+  const now = new Date();
+  const termNum = Number(String(term || '').replace(/\D+/g, '')) || (now.getMonth() >= 10 || now.getMonth() <= 2 ? 1 : now.getMonth() <= 6 ? 2 : 3);
+  let targetYear = Number(year) || now.getFullYear();
+  if (!year && !firstFriday && termNum === 1 && now.getMonth() >= 10) {
+    targetYear = now.getFullYear() + 1;
+  }
+
+  if (!firstFriday) {
+    if (termNum === 1) firstFriday = nthFridayOfMonth(targetYear, 0, 2); // 2nd Friday of January
+    else if (termNum === 2) firstFriday = nthFridayOfMonth(targetYear, 4, 1); // 1st Friday of May
+    else firstFriday = nthFridayOfMonth(targetYear, 8, 2); // 2nd Friday of September
+  } else {
+    targetYear = firstFriday.getUTCFullYear();
+  }
+
+  const dates = [];
+  for (let i = 0; i < weeksCount; i++) {
+    const d = new Date(firstFriday.getTime());
+    d.setUTCDate(d.getUTCDate() + i * 7);
+    dates.push(fmt(d));
+  }
+  return { year: targetYear, term: termNum, dates };
+}
+
 const EDU_SYSTEMS = {
-  scheme: 'You generate a scheme of work as JSON ONLY: {"title":string,"weeks":[{"week":number,"topic":string,"subtopics":string,"objectives":string,"competencies":string,"teacherActivities":string,"learnerActivities":string,"resources":string,"assessment":string,"remarks":string}]}. Produce EXACTLY the requested number of weeks, logically sequenced (foundations before dependent advanced topics). Use the supplied syllabus topics where available. Original content only.',
+  scheme: 'You generate a Heritage-Based Curriculum (HBC) teacher Scheme Book as JSON ONLY: {"title":string,"broadAims":[string],"topicsToBeCovered":[string],"sourceOfMatter":[string],"weeks":[{"week":number,"lessons":[{"lessonLabel":string,"topic":string,"content":string,"objectives":string,"competencies":string,"activities":string,"resources":string}]}]}. Produce EXACTLY the requested number of weeks, logically sequenced. Each week should have 2 to 4 lessons (e.g. "L 1", "L 2", "L 3 & 4"). In "objectives" start with "By the end of the lesson learners should be able to:" followed by measurable "- ..." bullets. In "activities" follow the structured format: "ASSUMED KNOWLEDGE ...", "INTRODUCTION ...", "STEP 1 ...", "STEP 2 ...", "STEP 3 ...", "STEP 4 ...", "STEP 5 Individual written work, on-spot remediation and extension work", "CONCLUSION ...". In "resources" cite syllabus page, learner book page, and teaching aids. Original content only.',
   'lesson-plan': 'You generate ONE complete daily lesson plan as JSON ONLY: {"title":string,"previousKnowledge":string,"objectives":[string],"materials":[string],"stages":[{"stage":string,"duration":string,"teacherActivities":string,"learnerActivities":string}],"assessment":string,"conclusion":string,"homework":string,"reflection":string}. Stage durations must sum to the requested lesson duration. Age-appropriate, practical, locally available resources.',
   exam: 'You generate an ORIGINAL practice examination as JSON ONLY: {"title":string,"instructions":[string],"sections":[{"name":string,"questions":[{"text":string,"marks":number,"type":string}]}]}. Question marks MUST sum exactly to the requested total marks. Questions must match the grade level and be unambiguous, with correct answers. This is a practice paper, never an official examination board paper.',
   'marking-guide': 'You generate a marking guide as JSON ONLY: {"guide":[{"question":number,"answer":string,"marks":number,"working":string}]}. Cover EVERY question of the exam supplied, with correct answers, mark allocations that match the paper, working steps for calculations, and acceptable alternatives/partial credit where relevant.',
@@ -2000,31 +2193,75 @@ function eduDocContent(kind, content, edu) {
   const head = `${edu.grade || ''} ${edu.subject || ''}`.trim();
   const sub = [edu.country, edu.level, edu.term ? `Term ${edu.term}` : ''].filter(Boolean).join(' \u00b7 ');
   if (kind === 'scheme') {
+    const weeksArr = Array.isArray(content.weeks) ? content.weeks : [];
+    const { year: resolvedYear, term: resolvedTerm, dates } = computeSchemeWeekDates({
+      term: edu.term,
+      year: edu.year,
+      startDate: edu.startDate,
+      weeksCount: Math.max(weeksArr.length, edu.weeks || 12),
+    });
+    const schemeTitle = content.title || `${head} — Term ${resolvedTerm} (${resolvedYear}) HBC Scheme Book`.trim();
+    const schemeRows = [];
+    weeksArr.forEach((w, wi) => {
+      const dateStr = dates[wi] || '';
+      const weekNum = w.week ?? (wi + 1);
+      const lessons = Array.isArray(w.lessons) && w.lessons.length ? w.lessons : [{
+        lessonLabel: 'L 1–4',
+        topic: w.topic || '',
+        content: w.subtopics || '',
+        objectives: w.objectives || '',
+        competencies: w.competencies || '',
+        activities: [w.teacherActivities, w.learnerActivities].filter(Boolean).join('\n'),
+        resources: [w.resources, w.assessment].filter(Boolean).join('\n'),
+      }];
+      lessons.forEach((ls, li) => {
+        const weekCell = li === 0
+          ? `Week ${weekNum}\n${dateStr}\n${ls.lessonLabel || `L ${li + 1}`}`
+          : (ls.lessonLabel || `L ${li + 1}`);
+        schemeRows.push([
+          weekCell,
+          [ls.topic, ls.content].filter(Boolean).join('\n'),
+          ls.objectives || '',
+          ls.competencies || '',
+          ls.activities || '',
+          ls.resources || '',
+        ]);
+      });
+    });
+
     return {
-      title: content.title || `${head} Scheme of Work`,
-      subtitle: sub,
+      landscape: true,
+      title: schemeTitle,
+      subtitle: [edu.country || 'Zimbabwe', edu.level || 'Primary', `Term ${resolvedTerm} ${resolvedYear}`, `${weeksArr.length} Weeks`].filter(Boolean).join(' \u00b7 '),
       sections: [
         { heading: 'Scheme Information', bullets: [
-          `School: ${edu.schoolName || '(school name)'}`,
-          `Teacher: ${edu.teacherName || '(teacher name)'}`,
-          `Country: ${edu.country || ''}`,
-          `Level: ${edu.level || ''}`,
-          `Grade/Form: ${edu.grade || ''}`,
-          `Subject: ${edu.subject || ''}`,
-          `Term: ${edu.term || ''}`,
-          `Teaching weeks: ${(content.weeks || []).length}`,
+          `School: ${edu.schoolName || '______________________________'}`,
+          `Teacher: ${edu.teacherName || '______________________________'}`,
+          `Country / Curriculum: ${edu.country || 'Zimbabwe'} (Heritage-Based Curriculum)`,
+          `Level / Grade: ${[edu.level, edu.grade].filter(Boolean).join(' \u00b7 ')}`,
+          `Learning Area / Subject: ${edu.subject || ''}`,
+          `Term & Year: Term ${resolvedTerm}, ${resolvedYear}`,
+          `Term Dates: ${dates[0] || ''} to ${dates[weeksArr.length - 1] || ''} (${weeksArr.length} weeks)`,
         ] },
+        ...(Array.isArray(content.broadAims) && content.broadAims.length
+          ? [{ heading: 'Broad Aims', bullets: content.broadAims.map(String) }]
+          : []),
+        ...(Array.isArray(content.topicsToBeCovered) && content.topicsToBeCovered.length
+          ? [{ heading: 'Topics to be Covered', bullets: content.topicsToBeCovered.map(String) }]
+          : []),
+        ...(Array.isArray(content.sourceOfMatter) && content.sourceOfMatter.length
+          ? [{ heading: 'Source of Matter', bullets: content.sourceOfMatter.map(String) }]
+          : []),
         { heading: 'Term Scheme of Work', table: {
-          headers: ['Week', 'Topic', 'Learning Objectives', 'Teacher & Learner Activities', 'Assessment'],
-          rows: (content.weeks || []).map((w) => [
-            String(w.week ?? ''),
-            [w.topic, w.subtopics].filter(Boolean).join('\n'),
-            [w.objectives, w.competencies].filter(Boolean).join('\n'),
-            [w.teacherActivities, w.learnerActivities, w.resources].filter(Boolean).join(' | '),
-            w.assessment || '',
-          ]),
+          headers: ['Week Ending', 'Topic / Content', 'Objectives', 'Competencies', 'Teaching / Learning Activities', 'Resources / References'],
+          colWidths: [10, 18, 19, 12, 27, 14],
+          rows: schemeRows,
         } },
-        { heading: 'Evaluation and Approval', paragraphs: ['Head of Department signature: __________________________', 'Date: ____________________', 'Remarks: ______________________________________________'] },
+        { heading: 'Evaluation and Approval', paragraphs: [
+          'General Evaluation: ____________________________________________________________________________',
+          'Individual Evaluation: _________________________________________________________________________',
+          'Head of Department / TIC Signature: __________________________   Date: ____________________',
+        ] },
       ],
     };
   }
@@ -2128,13 +2365,14 @@ async function buildDocPair(userId, jobId, kind, docContent, baseSlug) {
 }
 
 async function runEduResource(req, res, kind, systemKey) {
+  const prompt = String(req.body?.prompt || '').trim().slice(0, 4000);
+  if (prompt.length < 3) return res.status(400).json({ success: false, error: 'Describe the teaching resource to create.' });
   if (!requireConfiguredKey(res)) return;
   if (!checkSpendingGuards(req.user, res)) return;
   const quota = reserveUsage(req.user, 'chat');
   if (!quota.ok) {
     return res.status(429).set('X-Usage-Limit', '1').json({ success: false, error: 'Daily limit reached. Upgrade your plan for more generations.', limit: quota.limit, planLabel: quota.planLabel });
   }
-  const prompt = String(req.body?.prompt || '').trim().slice(0, 4000);
   const context = String(req.body?.context || '').slice(0, 6000);
   const eduIn = (req.body && req.body.edu && typeof req.body.edu === 'object') ? req.body.edu : {};
   const edu = {
@@ -2143,13 +2381,14 @@ async function runEduResource(req, res, kind, systemKey) {
     grade: String(eduIn.grade || '').slice(0, 30),
     subject: String(eduIn.subject || '').slice(0, 60),
     term: eduIn.term ? String(eduIn.term).slice(0, 20) : '',
+    year: eduIn.year ? Number(eduIn.year) : undefined,
+    startDate: eduIn.startDate ? String(eduIn.startDate).slice(0, 20) : '',
     weeks: Math.max(1, Math.min(30, Number(eduIn.weeks) || 12)),
     durationMinutes: Math.max(10, Math.min(600, Number(eduIn.durationMinutes) || 40)),
     totalMarks: Math.max(5, Math.min(300, Number(eduIn.totalMarks) || 50)),
     schoolName: String(eduIn.schoolName || '').slice(0, 80),
     teacherName: String(eduIn.teacherName || '').slice(0, 80),
   };
-  if (prompt.length < 3) return res.status(400).json({ success: false, error: 'Describe the teaching resource to create.' });
   const jobId = 'job_' + randomUUID().slice(0, 12);
   const nowIso = new Date().toISOString();
   db.prepare('INSERT INTO generation_jobs(id,user_id,kind,status,prompt,created_at) VALUES(?,?,?,?,?,?)')
@@ -2162,7 +2401,7 @@ async function runEduResource(req, res, kind, systemKey) {
   if (!topicCtx.verified) {
     warnings.push('Provisional curriculum alignment: no verified syllabus on file for this selection — teacher review required before classroom use.');
   }
-  const tokCap = kind === 'textbook' ? 8192 : 4096;
+  const tokCap = (kind === 'textbook' || kind === 'scheme') ? 8192 : 4096;
   const baseUserMsg = `Request: ${prompt}\n\nCurriculum selection: country=${edu.country}, level=${edu.level}, grade=${edu.grade}, subject=${edu.subject}, term=${edu.term}, weeks=${edu.weeks}, durationMinutes=${edu.durationMinutes}, totalMarks=${edu.totalMarks}.\n\nSyllabus topics on file:\n${topicCtx.text}\n\nConversation context:\n${context || '(none)'}`
     + (kind === 'scheme' ? `\nProduce EXACTLY ${edu.weeks} weekly rows.` : '')
     + (kind === 'exam' ? `\nQuestion marks MUST sum to exactly ${edu.totalMarks} in total.` : '');
@@ -2615,6 +2854,32 @@ app.get('/api/payments/paynow/status/:reference', auth, async (req, res) => {
   });
 });
 
+app.get('/api/payments/history', auth, (req, res) => {
+  const rows = db.prepare(`
+    SELECT reference, plan, amount_usd, method, status, applied, created_at, updated_at
+    FROM paynow_orders
+    WHERE user_id=?
+    ORDER BY created_at DESC
+    LIMIT 50
+  `).all(req.user.id);
+  const history = rows.map((r) => {
+    const planId = LEGACY_PLAN_IDS[r.plan] || r.plan;
+    return {
+      reference: r.reference,
+      plan: planId,
+      planLabel: PLAN_LABELS[planId] || planId,
+      amountUsd: Number(r.amount_usd || 0),
+      method: r.method,
+      status: r.applied ? 'paid' : r.status,
+      state: orderState(r),
+      paid: !!r.applied,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+  });
+  res.json({ history });
+});
+
 // Where Paynow sends the customer's browser after card checkout.
 app.get('/api/payments/paynow/return', (req, res) => {
   const ref = escapeHtml(String(req.query.ref || '').slice(0, 80));
@@ -2740,11 +3005,11 @@ app.get('/api/storage', auth, (req, res) => {
 
 // ---------- Conversations (strictly isolated per user_id) ----------
 app.get('/api/conversations', auth, (req, res) => {
-  const rows = db.prepare('SELECT id, title, messages_json, pinned, created_at, updated_at FROM conversations WHERE user_id=? ORDER BY pinned DESC, updated_at DESC').all(req.user.id);
+  const rows = db.prepare('SELECT id, title, messages_json, pinned, archived, created_at, updated_at FROM conversations WHERE user_id=? ORDER BY pinned DESC, updated_at DESC').all(req.user.id);
   const conversations = rows.map((r) => {
     let messages = [];
     try { const parsed = JSON.parse(r.messages_json || '[]'); if (Array.isArray(parsed)) messages = parsed; } catch (_) {}
-    return { id: r.id, title: r.title, messages, pinned: !!r.pinned, createdAt: r.created_at, updatedAt: r.updated_at };
+    return { id: r.id, title: r.title, messages, pinned: !!r.pinned, archived: !!r.archived, createdAt: r.created_at, updatedAt: r.updated_at };
   });
   res.json({ conversations });
 });
@@ -2769,20 +3034,22 @@ app.put('/api/conversations/:id', auth, (req, res) => {
     });
   }
   const pinned = req.body?.pinned ? 1 : 0;
+  const archived = req.body?.archived ? 1 : 0;
   const now = Date.now();
   const createdAt = Number(req.body?.createdAt) || now;
   const updatedAt = Number(req.body?.updatedAt) || now;
   db.prepare(`
-    INSERT INTO conversations(id, user_id, title, messages_json, pinned, created_at, updated_at)
-    VALUES(?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO conversations(id, user_id, title, messages_json, pinned, archived, created_at, updated_at)
+    VALUES(?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       title=excluded.title,
       messages_json=excluded.messages_json,
       pinned=excluded.pinned,
+      archived=excluded.archived,
       updated_at=excluded.updated_at
     WHERE conversations.user_id=excluded.user_id
-  `).run(id, req.user.id, title, messagesJson, pinned, createdAt, updatedAt);
-  res.json({ ok: true, id, pinned: !!pinned, updatedAt });
+  `).run(id, req.user.id, title, messagesJson, pinned, archived, createdAt, updatedAt);
+  res.json({ ok: true, id, pinned: !!pinned, archived: !!archived, updatedAt });
 });
 
 app.delete('/api/conversations/:id', auth, (req, res) => {
@@ -2899,6 +3166,373 @@ app.delete('/api/user/avatar', auth, (req, res) => {
   db.prepare('UPDATE user_preferences SET avatar_uri=NULL, updated_at=CURRENT_TIMESTAMP WHERE user_id=?').run(req.user.id);
   const freshUser = db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id);
   res.json({ ok: true, avatarData: null, user: safeUser(freshUser) });
+});
+
+// ---- learning engine (pure, test-extractable) ----
+const KNOWLEDGE_CATEGORIES = ['instruction', 'correction', 'fact', 'preference', 'technical', 'repeated_question', 'failure', 'concept'];
+const KNOWLEDGE_SCOPES = ['personal', 'shared', 'system'];
+const KNOWLEDGE_STATUSES = ['unverified', 'verified', 'pending_review', 'rejected', 'superseded'];
+const LEARN_STOPWORDS = new Set(('the a an and or of to in is it its this that these those i you he she we they my your his her our their me him them us be are was were been being have has had do does did will would shall should can could may might must not no yes if then else when while at by for with about as into through after over between out against during without before under around among please tell give make know think want like just really very so such than too also').split(' '));
+function normalizeKnowledgeText(text) {
+  return String(text || '').toLowerCase().replace(/[^a-z0-9\s-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 1000);
+}
+function knowledgeTokens(normalized) {
+  return String(normalized || '').split(' ').filter((w) => w.length > 2 && !LEARN_STOPWORDS.has(w));
+}
+function knowledgeTopicKey(normalized) {
+  return [...new Set(knowledgeTokens(normalized))].sort().slice(0, 6).join('-');
+}
+function containsSensitiveKnowledge(text) {
+  const t = String(text || '');
+  if (/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(t)) return true;
+  if (/(password|passwd|api[_ ]?key|secret|access[_ ]?token|auth[_ ]?token)\s*[:=]/i.test(t)) return true;
+  if (/\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|AKIA[A-Z0-9]{8,}|xox[bpas]-[A-Za-z0-9-]{8,})\b/.test(t)) return true;
+  if (/(\d{4}[\s-]){3}\d{4}/.test(t)) return true;
+  const digits = t.replace(/[^\d]/g, '');
+  if (digits.length >= 9 && digits.length <= 15 && /\b(phone|number|contact|whatsapp|call me)\b/i.test(t)) return true;
+  return false;
+}
+function classifyKnowledgeText(text) {
+  const t = String(text || '').trim();
+  const low = t.toLowerCase();
+  const explicitTeach = /\b(learn this|remember this|remember that|let me teach you|teach you something|update your understanding|this is how (it|this) works|note that)\b/.test(low);
+  if (/\b(you made a mistake|you got (it|that) wrong|that'?s wrong|that is wrong|incorrect|correction\s*:|not correct)\b/.test(low)) return { category: 'correction', explicitTeach: true, confidence: 0.9 };
+  if (/\b(doesn'?t work|not working|stopped working|keeps crashing|always fails|is broken)\b/.test(low) && /\b(you|sixminds|app|it)\b/.test(low)) return { category: 'failure', explicitTeach, confidence: 0.7 };
+  if (t.includes('?') && /\b(again|once more)\b|you didn'?t answer|you did not answer|as i (asked|said) before/.test(low)) return { category: 'repeated_question', explicitTeach, confidence: 0.65 };
+  if (/^(always|never|from now on|please always|make sure you|you should always|respond (in|with)|reply in)\b/.test(low) || (explicitTeach && /\b(always|never|from now on)\b/.test(low))) return { category: 'instruction', explicitTeach, confidence: explicitTeach ? 0.9 : 0.75 };
+  if (/\b(i prefer|i like|i love|i don'?t like|i hate|my favou?rite)\b/.test(low)) return { category: 'preference', explicitTeach, confidence: explicitTeach ? 0.9 : 0.7 };
+  if (/\b(api|sdk|endpoint|database|sql|javascript|typescript|python|react native|react|node|server|function|algorithm)\b/.test(low) && t.length >= 20) return { category: 'technical', explicitTeach, confidence: explicitTeach ? 0.85 : 0.6 };
+  if (/\b(means|is defined as|refers to|is a|are a|is an)\b/.test(low) && !t.endsWith('?')) return { category: 'concept', explicitTeach, confidence: explicitTeach ? 0.85 : 0.55 };
+  return { category: 'fact', explicitTeach, confidence: explicitTeach ? 0.85 : 0.5 };
+}
+function extractLearningsFromChat(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+  const sentences = raw.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  const strongFact = /\b(my name is|based in|living in|i am building|i'?m building|i am working on|my (business|company|shop|brand|project|app) is|is called|is named)\b/i;
+  const out = [];
+  const seen = new Set();
+  for (const s of sentences) {
+    if (s.length < 8 || s.length > 400) continue;
+    if (containsSensitiveKnowledge(s)) continue;
+    const c = classifyKnowledgeText(s);
+    const isQuestion = s.trim().endsWith('?');
+    const keep = c.explicitTeach || c.category === 'correction' || c.category === 'preference' || c.category === 'instruction' || (strongFact.test(s) && !isQuestion) || (c.category === 'concept' && !isQuestion);
+    if (!keep) continue;
+    const normalized = normalizeKnowledgeText(s);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push({ original_text: s.slice(0, 400), normalized_text: normalized, category: c.category, confidence: c.confidence, explicit_teach: c.explicitTeach });
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+function rankKnowledgeItems(query, items, limit = 6) {
+  const qToks = new Set(knowledgeTokens(normalizeKnowledgeText(query)));
+  if (!qToks.size) return [];
+  const list = (items || []).filter((it) => it && it.normalized_text);
+  if (!list.length) return [];
+  const df = new Map();
+  const itemToks = list.map((it) => {
+    const toks = new Set(knowledgeTokens(it.normalized_text));
+    toks.forEach((t) => df.set(t, (df.get(t) || 0) + 1));
+    return toks;
+  });
+  const N = Math.max(1, list.length);
+  const scored = [];
+  list.forEach((it, i) => {
+    const toks = itemToks[i];
+    let score = 0;
+    qToks.forEach((t) => { if (toks.has(t)) score += Math.log((N + 1) / ((df.get(t) || 0) + 0.5)) + 0.5; });
+    if (score <= 0) return;
+    score /= Math.sqrt(Math.max(1, toks.size));
+    if (it.verification_status === 'verified') score += 1.5;
+    if (it.scope === 'personal') score += 0.25;
+    scored.push({ ...it, score: Math.round(score * 1000) / 1000 });
+  });
+  scored.sort((a, b) => (b.score - a.score) || String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+  return scored.slice(0, Math.max(1, Math.min(10, limit || 6)));
+}
+function markKnowledgeConflicts(items) {
+  // Two items conflict when they talk about the same thing (high token
+  // overlap) but their normalized statements differ — e.g. an old fact and
+  // its correction that have not been superseded yet (different scopes).
+  const list = items || [];
+  const tokenSets = list.map((it) => new Set(knowledgeTokens(it.normalized_text)));
+  return list.map((it, i) => {
+    let conflict = false;
+    for (let j = 0; j < list.length && !conflict; j++) {
+      if (j === i || list[j].normalized_text === it.normalized_text) continue;
+      const a = tokenSets[i];
+      const b = tokenSets[j];
+      if (!a.size || !b.size) continue;
+      let inter = 0;
+      a.forEach((t) => { if (b.has(t)) inter++; });
+      const union = a.size + b.size - inter;
+      if (union > 0 && inter / union >= 0.5) conflict = true;
+    }
+    return { ...it, conflict };
+  });
+}
+// ---- end learning engine (pure) ----
+
+const isAdminEmail = (email) => ADMIN_EMAILS.has(String(email || '').toLowerCase());
+function knowledgeRow(r) {
+  if (!r) return null;
+  return {
+    id: r.id, userId: r.user_id, scope: r.scope, category: r.category,
+    originalText: r.original_text, normalizedText: r.normalized_text, topicKey: r.topic_key,
+    sourceType: r.source_type, sourceRef: r.source_ref, confidence: r.confidence,
+    verificationStatus: r.verification_status, version: r.version, supersedesId: r.supersedes_id,
+    useCount: r.use_count, createdAt: r.created_at, updatedAt: r.updated_at,
+  };
+}
+function insertKnowledge({ userId, scope, category, originalText, sourceType = 'explicit_teach', sourceRef = null, confidence = 0.7, verificationStatus = 'unverified', supersedesId = null, version = 1 }) {
+  const normalized = normalizeKnowledgeText(originalText);
+  if (!normalized) return null;
+  const findByKey = (onlyActive) => {
+    const where = userId == null
+      ? `scope=? AND user_id IS NULL AND normalized_text=? ${onlyActive ? "AND verification_status NOT IN ('superseded','rejected')" : ''}`
+      : `scope=? AND user_id=? AND normalized_text=? ${onlyActive ? "AND verification_status NOT IN ('superseded','rejected')" : ''}`;
+    const params = userId == null ? [scope, normalized] : [scope, userId, normalized];
+    return db.prepare(`SELECT * FROM knowledge_items WHERE ${where} ORDER BY id DESC LIMIT 1`).get(...params);
+  };
+  const existing = findByKey(true);
+  if (existing && !supersedesId) return { item: knowledgeRow(existing), deduped: true };
+  try {
+    const info = db.prepare(`
+      INSERT INTO knowledge_items(user_id, scope, category, original_text, normalized_text, topic_key, source_type, source_ref, confidence, verification_status, version, supersedes_id)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(userId, scope, category, String(originalText).slice(0, 1000), normalized, knowledgeTopicKey(normalized), sourceType, sourceRef, confidence, verificationStatus, version, supersedesId);
+    return { item: knowledgeRow(db.prepare('SELECT * FROM knowledge_items WHERE id=?').get(info.lastInsertRowid)), deduped: false };
+  } catch (e) {
+    // UNIQUE(user_id, scope, normalized_text) hit a superseded/rejected row:
+    // revive that row as the new active version instead of failing.
+    const revived = findByKey(false);
+    if (!revived) throw e;
+    db.prepare(`UPDATE knowledge_items SET category=?, original_text=?, topic_key=?, source_type=?, source_ref=?, confidence=?, verification_status=?, version=version+1, supersedes_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`)
+      .run(category, String(originalText).slice(0, 1000), knowledgeTopicKey(normalized), sourceType, sourceRef, confidence, verificationStatus, supersedesId, revived.id);
+    return { item: knowledgeRow(db.prepare('SELECT * FROM knowledge_items WHERE id=?').get(revived.id)), deduped: true };
+  }
+}
+function relevantKnowledge(userId, query, limit = 6) {
+  const rows = db.prepare(`
+    SELECT * FROM knowledge_items
+    WHERE verification_status NOT IN ('superseded','rejected')
+      AND ((user_id=? AND scope='personal') OR (scope IN ('shared','system') AND verification_status='verified'))
+    ORDER BY updated_at DESC LIMIT 800
+  `).all(userId);
+  const ranked = markKnowledgeConflicts(rankKnowledgeItems(query, rows, limit));
+  for (const r of ranked) {
+    try { db.prepare('UPDATE knowledge_items SET use_count=use_count+1 WHERE id=?').run(r.id); } catch {}
+  }
+  return ranked.map((r) => ({ ...knowledgeRow(r), score: r.score, conflict: !!r.conflict }));
+}
+function buildEvalReport() {
+  const n = (sql, ...p) => Number(db.prepare(sql).get(...p)?.n || 0);
+  const active = `verification_status NOT IN ('superseded','rejected')`;
+  const byScope = Object.fromEntries(db.prepare(`SELECT scope, COUNT(*) AS n FROM knowledge_items WHERE ${active} GROUP BY scope`).all().map((r) => [r.scope, r.n]));
+  const byStatus = Object.fromEntries(db.prepare(`SELECT verification_status, COUNT(*) AS n FROM knowledge_items GROUP BY verification_status`).all().map((r) => [r.verification_status, r.n]));
+  const byCategory = Object.fromEntries(db.prepare(`SELECT category, COUNT(*) AS n FROM knowledge_items WHERE ${active} GROUP BY category`).all().map((r) => [r.category, r.n]));
+  const corrections = n(`SELECT COUNT(*) AS n FROM knowledge_items WHERE category='correction' AND ${active}`);
+  const pendingShared = n(`SELECT COUNT(*) AS n FROM knowledge_items WHERE scope='shared' AND verification_status='pending_review'`);
+  const fbPos = n(`SELECT COUNT(*) AS n FROM feedback_events WHERE rating=1`);
+  const fbNeg = n(`SELECT COUNT(*) AS n FROM feedback_events WHERE rating=-1`);
+  const fbProblems = n(`SELECT COUNT(*) AS n FROM feedback_events WHERE kind='report_problem'`);
+  const tasksByStatus = Object.fromEntries(db.prepare(`SELECT status, COUNT(*) AS n FROM improvement_tasks GROUP BY status`).all().map((r) => [r.status, r.n]));
+  const examples = (sql) => db.prepare(sql).all().map((r) => String(r.explanation || '').slice(0, 160)).filter(Boolean).slice(0, 3);
+  const weaknesses = [];
+  const addWeakness = (key, label, evidenceCount, likelyCause, proposedImprovement, expectedBenefit, testingRequirements, ex) => {
+    if (evidenceCount > 0) weaknesses.push({ key, label, evidenceCount, frequency: evidenceCount, likelyCause, proposedImprovement, expectedBenefit, testingRequirements, examples: ex || [] });
+  };
+  addWeakness('negative_ratings', 'Users rated responses negatively', fbNeg,
+    'Answers that miss the request, lack grounding, or tone/format problems (needs per-case review of explanations).',
+    'Review negative-feedback explanations in the Developer Console, turn recurring causes into knowledge corrections or prompt fixes, then re-check ratings.',
+    'Fewer negative ratings on similar questions.', 'tests/learning.integration.test.mjs (feedback flow) + targeted QA prompts for the top cause.', examples(`SELECT explanation FROM feedback_events WHERE rating=-1 AND explanation IS NOT NULL ORDER BY id DESC LIMIT 3`));
+  addWeakness('user_corrections', 'Users repeatedly correct SixMinds', corrections,
+    'Missing or outdated learned knowledge for topics users ask about.',
+    'Verified corrections already enter retrieval for their owner; review correction themes weekly and promote broadly useful ones to shared knowledge after admin verification.',
+    'Fewer repeat corrections on corrected topics.', 'Correction supersedes old item (integration test) + relevant-endpoint returns the corrected text.', examples(`SELECT original_text AS explanation FROM knowledge_items WHERE category='correction' AND ${active} ORDER BY id DESC LIMIT 3`));
+  addWeakness('reported_problems', 'Users report recurring problems', fbProblems,
+    'A specific failure mode users can see but the model cannot (tool failures, formatting, wrong artefacts).',
+    'Triage reported-problem explanations into improvement tasks; fix the top recurring cause in a sandbox branch before proposing deployment.',
+    'Fewer user-reported failures.', 'Reproduce from the explanation, add a regression test, run tests/learning.integration.test.mjs.', examples(`SELECT explanation FROM feedback_events WHERE kind='report_problem' ORDER BY id DESC LIMIT 3`));
+  addWeakness('shared_review_backlog', 'Shared knowledge awaiting verification', pendingShared,
+    'Users submitted shared knowledge faster than admins review it.',
+    'Admin reviews pending shared submissions in the Developer Console (verify or reject). Never auto-verify shared knowledge.',
+    'Verified shared knowledge becomes retrievable by everyone.', 'Integration test: pending shared item is invisible to other users until verified.');
+  return {
+    generatedAt: new Date().toISOString(),
+    counts: { knowledgeByScope: byScope, knowledgeByStatus: byStatus, knowledgeByCategory: byCategory, corrections, pendingShared, feedbackPositive: fbPos, feedbackNegative: fbNeg, feedbackProblems: fbProblems, tasksByStatus },
+    weaknesses,
+    thresholds: { taskMinEvidence: 2 },
+  };
+}
+function runEvalSession(createdBy = null) {
+  const report = buildEvalReport();
+  const created = [];
+  const existing = [];
+  for (const w of report.weaknesses) {
+    if (w.evidenceCount < (report.thresholds.taskMinEvidence || 2)) continue;
+    const open = db.prepare(`SELECT id FROM improvement_tasks WHERE weakness_key=? AND status IN ('proposed','approved') LIMIT 1`).get(w.key);
+    if (open) { existing.push(w.key); continue; }
+    const info = db.prepare(`INSERT INTO improvement_tasks(weakness_key, title, evidence, status, created_by) VALUES(?,?,?,'proposed',?)`)
+      .run(w.key, `Improve: ${w.label}`, JSON.stringify({ evidenceCount: w.evidenceCount, likelyCause: w.likelyCause, proposedImprovement: w.proposedImprovement, expectedBenefit: w.expectedBenefit, testingRequirements: w.testingRequirements, examples: w.examples }), createdBy);
+    created.push(db.prepare('SELECT * FROM improvement_tasks WHERE id=?').get(info.lastInsertRowid));
+  }
+  return { created: created.filter(Boolean).map((r) => ({ id: r.id, weaknessKey: r.weakness_key, title: r.title, status: r.status })), existing, counts: report.counts };
+}
+const AUTO_IMPROVE_MINUTES = Number(process.env.SIXMINDS_AUTO_IMPROVE_MINUTES || 0);
+if (AUTO_IMPROVE_MINUTES > 0) {
+  const timer = setInterval(() => {
+    try {
+      const r = runEvalSession(null);
+      if (r.created.length) console.log(`[SixMinds Self-Improve] ${r.created.length} improvement task(s) proposed for human review.`);
+    } catch (e) { console.warn('[SixMinds Self-Improve]', e.message); }
+  }, AUTO_IMPROVE_MINUTES * 60 * 1000);
+  if (timer.unref) timer.unref();
+}
+const validKnowledgeText = (v) => { const t = String(v || '').trim(); return t.length >= 3 && t.length <= 1000 ? t : null; };
+const SENSITIVE_MSG = 'This looks like private or secret information (contact details, passwords, keys or card numbers). Server knowledge never stores those — on-device memory still can.';
+
+app.post('/api/knowledge/learn', auth, (req, res) => {
+  const text = String(req.body?.text || '').trim();
+  if (text.length < 3) return res.json({ learned: [] });
+  const learned = [];
+  for (const it of extractLearningsFromChat(text.slice(0, 4000))) {
+    const r = insertKnowledge({
+      userId: req.user.id, scope: 'personal', category: it.category, originalText: it.original_text,
+      sourceType: 'conversation', sourceRef: req.body?.sourceRef ? String(req.body.sourceRef).slice(0, 120) : null,
+      confidence: it.confidence, verificationStatus: it.explicit_teach ? 'verified' : 'unverified',
+    });
+    if (r?.item) learned.push(r.item);
+  }
+  res.json({ learned });
+});
+
+app.post('/api/knowledge', auth, (req, res) => {
+  const text = validKnowledgeText(req.body?.text);
+  if (!text) return res.status(400).json({ error: 'Teach SixMinds with a short statement (3–1000 characters).' });
+  if (containsSensitiveKnowledge(text)) return res.status(400).json({ error: SENSITIVE_MSG });
+  let scope = String(req.body?.scope || 'personal').toLowerCase();
+  if (!KNOWLEDGE_SCOPES.includes(scope)) scope = 'personal';
+  if (scope === 'system' && !isAdminEmail(req.user.email)) return res.status(403).json({ error: 'System knowledge can only be added by an administrator.' });
+  const c = classifyKnowledgeText(text);
+  const r = insertKnowledge({
+    userId: req.user.id, scope, category: c.category, originalText: text,
+    sourceType: 'explicit_teach', confidence: Math.max(c.confidence, 0.85),
+    verificationStatus: scope === 'shared' ? 'pending_review' : 'verified',
+  });
+  res.json({ knowledge: r?.item || null, deduped: !!r?.deduped });
+});
+
+app.get('/api/knowledge/relevant', auth, (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (q.length < 2) return res.json({ items: [] });
+  res.json({ items: relevantKnowledge(req.user.id, q, Number(req.query.limit || 6)) });
+});
+
+app.get('/api/knowledge', auth, (req, res) => {
+  const admin = isAdminEmail(req.user.email);
+  const scopeQ = String(req.query.scope || 'all').toLowerCase();
+  const statusQ = String(req.query.status || '').toLowerCase();
+  let rows;
+  if (scopeQ === 'personal') {
+    rows = db.prepare(`SELECT * FROM knowledge_items WHERE user_id=? AND verification_status!='superseded' ORDER BY updated_at DESC LIMIT 500`).all(req.user.id);
+  } else if (scopeQ === 'shared') {
+    rows = db.prepare(`SELECT * FROM knowledge_items WHERE scope='shared' AND verification_status!='superseded' AND (verification_status='verified' OR user_id=?${admin ? ' OR 1=1' : ''}) ORDER BY updated_at DESC LIMIT 500`).all(req.user.id);
+  } else if (scopeQ === 'system') {
+    rows = db.prepare(`SELECT * FROM knowledge_items WHERE scope='system' AND verification_status='verified' ORDER BY updated_at DESC LIMIT 500`).all();
+  } else {
+    rows = [
+      ...db.prepare(`SELECT * FROM knowledge_items WHERE user_id=? AND scope='personal' AND verification_status!='superseded' ORDER BY updated_at DESC LIMIT 500`).all(req.user.id),
+      ...db.prepare(`SELECT * FROM knowledge_items WHERE scope='shared' AND verification_status!='superseded' AND (verification_status='verified' OR user_id=?${admin ? ' OR 1=1' : ''}) ORDER BY updated_at DESC LIMIT 500`).all(req.user.id),
+      ...db.prepare(`SELECT * FROM knowledge_items WHERE scope='system' AND verification_status='verified' ORDER BY updated_at DESC LIMIT 200`).all(),
+    ];
+  }
+  if (KNOWLEDGE_STATUSES.includes(statusQ)) rows = rows.filter((r) => r.verification_status === statusQ);
+  res.json({ knowledge: rows.map(knowledgeRow), isAdmin: admin });
+});
+
+app.post('/api/knowledge/:id/correct', auth, (req, res) => {
+  const row = db.prepare('SELECT * FROM knowledge_items WHERE id=?').get(Number(req.params.id));
+  if (!row || (row.user_id !== req.user.id && !isAdminEmail(req.user.email))) return res.status(404).json({ error: 'Knowledge item not found.' });
+  const correction = validKnowledgeText(req.body?.correction);
+  if (!correction) return res.status(400).json({ error: 'Enter a correction (3–1000 characters).' });
+  if (containsSensitiveKnowledge(correction)) return res.status(400).json({ error: SENSITIVE_MSG });
+  const r = insertKnowledge({
+    userId: row.user_id, scope: row.scope, category: 'correction', originalText: correction,
+    sourceType: 'correction', sourceRef: req.body?.sourceRef ? String(req.body.sourceRef).slice(0, 120) : null,
+    confidence: 0.9, verificationStatus: row.scope === 'shared' ? 'pending_review' : 'verified',
+    supersedesId: row.id, version: (row.version || 1) + 1,
+  });
+  if (!r?.item) return res.status(400).json({ error: 'Correction could not be saved.' });
+  if (r.deduped && r.item.id === row.id) return res.json({ knowledge: r.item, unchanged: true });
+  db.prepare(`UPDATE knowledge_items SET verification_status='superseded', updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(row.id);
+  res.json({ knowledge: r.item, supersedesId: row.id });
+});
+
+app.post('/api/knowledge/:id/verify', requireAdmin, (req, res) => {
+  const status = String(req.body?.status || '').toLowerCase();
+  if (!['verified', 'rejected'].includes(status)) return res.status(400).json({ error: "status must be 'verified' or 'rejected'." });
+  const row = db.prepare('SELECT * FROM knowledge_items WHERE id=?').get(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Knowledge item not found.' });
+  db.prepare(`UPDATE knowledge_items SET verification_status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(status, row.id);
+  res.json({ knowledge: knowledgeRow(db.prepare('SELECT * FROM knowledge_items WHERE id=?').get(row.id)) });
+});
+
+app.delete('/api/knowledge/:id', auth, (req, res) => {
+  const row = db.prepare('SELECT * FROM knowledge_items WHERE id=?').get(Number(req.params.id));
+  if (!row || (row.user_id !== req.user.id && !isAdminEmail(req.user.email))) return res.status(404).json({ error: 'Knowledge item not found.' });
+  db.prepare('DELETE FROM knowledge_items WHERE id=?').run(row.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/feedback', auth, (req, res) => {
+  const ratingRaw = Number(req.body?.rating || 0);
+  const rating = [-1, 0, 1].includes(ratingRaw) ? ratingRaw : 0;
+  let kind = String(req.body?.kind || 'rating').toLowerCase();
+  if (!['rating', 'correct', 'teach', 'confirm', 'report_problem'].includes(kind)) kind = 'rating';
+  const clip = (v) => { const t = String(v || '').trim(); return t ? t.slice(0, 1000) : null; };
+  const explanation = clip(req.body?.explanation);
+  const teachText = clip(req.body?.teachText);
+  let knowledge = null;
+  const toLearn = teachText || (kind === 'correct' || kind === 'teach' ? explanation : '');
+  if (toLearn && toLearn.length >= 3 && !containsSensitiveKnowledge(toLearn)) {
+    const c = classifyKnowledgeText(toLearn);
+    const category = kind === 'correct' ? 'correction' : c.category;
+    const r = insertKnowledge({
+      userId: req.user.id, scope: 'personal', category, originalText: toLearn,
+      sourceType: 'feedback', sourceRef: req.body?.conversationId ? String(req.body.conversationId).slice(0, 120) : null,
+      confidence: Math.max(c.confidence, 0.8), verificationStatus: 'verified',
+    });
+    knowledge = r?.item || null;
+  }
+  const info = db.prepare(`INSERT INTO feedback_events(user_id, conversation_id, message_id, rating, kind, explanation, knowledge_id) VALUES(?,?,?,?,?,?,?)`)
+    .run(req.user.id, req.body?.conversationId ? String(req.body.conversationId).slice(0, 120) : null, req.body?.messageId ? String(req.body.messageId).slice(0, 120) : null, rating, kind, explanation, knowledge?.id || null);
+  res.json({ ok: true, feedbackId: info.lastInsertRowid, knowledge });
+});
+
+app.get('/api/eval/report', requireAdmin, (_req, res) => {
+  res.json(buildEvalReport());
+});
+
+app.post('/api/eval/session', requireAdmin, (req, res) => {
+  res.json(runEvalSession(req.user?.id || null));
+});
+
+app.get('/api/eval/tasks', requireAdmin, (_req, res) => {
+  const rows = db.prepare('SELECT * FROM improvement_tasks ORDER BY id DESC LIMIT 100').all();
+  res.json({ tasks: rows.map((r) => ({ id: r.id, weaknessKey: r.weakness_key, title: r.title, evidence: r.evidence, status: r.status, createdBy: r.created_by, createdAt: r.created_at, updatedAt: r.updated_at })) });
+});
+
+app.post('/api/eval/tasks/:id/status', requireAdmin, (req, res) => {
+  const status = String(req.body?.status || '').toLowerCase();
+  if (!['approved', 'rejected', 'done'].includes(status)) return res.status(400).json({ error: "status must be 'approved', 'rejected' or 'done'." });
+  const row = db.prepare('SELECT * FROM improvement_tasks WHERE id=?').get(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Task not found.' });
+  db.prepare(`UPDATE improvement_tasks SET status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(status, row.id);
+  res.json({ ok: true, id: row.id, status });
 });
 
 // ---------- Protected Admin Dashboard & Spending Controls ----------

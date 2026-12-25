@@ -83,6 +83,55 @@ export function SixMindsLogo({ size = 56, animate = true }) {
 // Keep LixSpark alias for backwards compatibility
 export const LixSpark = SixMindsLogo;
 
+const DOODLE_ICONS = ['chatbubble-outline', 'sparkles-outline', 'bulb-outline', 'code-slash-outline', 'document-text-outline'];
+const DOODLE_ROTATIONS = ['-18deg', '14deg', '-10deg', '22deg', '-24deg', '12deg', '-14deg'];
+
+export const ChatDoodleBackground = React.memo(function ChatDoodleBackground({ light = false }) {
+  const tint = light ? '#1e293b' : '#cbd5e1';
+  const rows = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  const cols = [0, 1, 2, 3, 4, 5, 6];
+  return (
+    <View style={[StyleSheet.absoluteFill, { overflow: 'hidden', opacity: light ? 0.07 : 0.075 }]} pointerEvents="none">
+      {rows.map((r) => (
+        <View
+          key={r}
+          style={{
+            flex: 1,
+            flexDirection: 'row',
+            justifyContent: 'space-around',
+            alignItems: 'center',
+            transform: [{ translateX: r % 2 === 0 ? -10 : 12 }],
+          }}
+        >
+          {cols.map((c) => {
+            const idx = r * cols.length + c;
+            const rot = DOODLE_ROTATIONS[idx % DOODLE_ROTATIONS.length];
+            const isLogo = idx % 3 !== 2;
+            const size = 18 + (idx % 3) * 4;
+            return (
+              <View key={c} style={{ transform: [{ rotate: rot }], padding: 2 }}>
+                {isLogo ? (
+                  <RNImage
+                    source={SIXMINDS_LOGO_SRC}
+                    style={{ width: size, height: size, tintColor: tint }}
+                    resizeMode="contain"
+                  />
+                ) : (
+                  <Ionicons
+                    name={DOODLE_ICONS[(idx >> 1) % DOODLE_ICONS.length]}
+                    size={size - 2}
+                    color={tint}
+                  />
+                )}
+              </View>
+            );
+          })}
+        </View>
+      ))}
+    </View>
+  );
+});
+
 export function AvatarDot({ size = 30 }) {
   return (
     <LinearGradient
@@ -317,7 +366,7 @@ function RichTable({ header, aligns, rows, light = false }) {
   );
 }
 
-export function RichMessage({ text, onEditCode, onSuggestion, light = false }) {
+export function RichMessage({ text, onEditCode, onPreviewHtml, onSuggestion, light = false }) {
   const source = String(text || '').replace(/\r\n/g, '\n');
   const blocks = source.split(/```/);
 
@@ -430,7 +479,7 @@ export function RichMessage({ text, onEditCode, onSuggestion, light = false }) {
         const language = meta[0] || 'code';
         const fileName = meta.length > 1 ? meta.slice(1).join(' ') : '';
         const code = rows.slice(1).join('\n');
-        return <CodeBlockView key={index} language={language} fileName={fileName} code={code} onEdit={() => onEditCode && onEditCode(code)} />;
+        return <CodeBlockView key={index} language={language} fileName={fileName} code={code} onEdit={() => onEditCode && onEditCode(code)} onPreviewHtml={onPreviewHtml} />;
       })}
     </View>
   );
@@ -442,7 +491,7 @@ export function RichMessage({ text, onEditCode, onSuggestion, light = false }) {
 //  • a blinking block cursor at the caret while the reply is being presented.
 // While waiting for the first token the chat shows the classic loader
 // spinner instead. Historical / finished messages render full text at once.
-export function StreamRichMessage({ text, streaming, onEditCode, onSuggestion, light = false }) {
+export function StreamRichMessage({ text, streaming, onEditCode, onPreviewHtml, onSuggestion, light = false }) {
   const full = String(text || '');
   const target = full.length;
   const [shown, setShown] = useState(streaming ? 0 : target);
@@ -489,10 +538,10 @@ export function StreamRichMessage({ text, streaming, onEditCode, onSuggestion, l
   // first token arrives the chat shows the classic WorkingLoader spinner
   // instead (restored behaviour), so the two indicators never stack.
   const cursor = streaming && visible.length > 0 ? (cursorOn ? '▍' : '​') : '';
-  return <RichMessage text={visible + cursor} onEditCode={onEditCode} onSuggestion={onSuggestion} light={light} />;
+  return <RichMessage text={visible + cursor} onEditCode={onEditCode} onPreviewHtml={onPreviewHtml} onSuggestion={onSuggestion} light={light} />;
 }
 
-function CodeBlockView({ language, fileName, code, onEdit }) {
+function CodeBlockView({ language, fileName, code, onEdit, onPreviewHtml }) {
   const [copied, setCopied] = useState(false);
 
   const copy = async () => {
@@ -505,15 +554,31 @@ function CodeBlockView({ language, fileName, code, onEdit }) {
   };
 
   const langLabel = String(language || 'code').toLowerCase();
+  const canPreview = typeof onPreviewHtml === 'function' && (langLabel === 'html' || langLabel === 'htm' || langLabel === 'svg');
   const lines = String(code || '').split('\n');
 
   return (
     <View style={rich.codeBox}>
       <View style={rich.codeHeader}>
         <Text style={rich.codeLang}>{langLabel}{fileName ? `  ${fileName}` : ''}</Text>
-        <Pressable onPress={copy} hitSlop={12} accessibilityLabel="Copy code" style={rich.codeCopyBtn}>
-          <Ionicons name={copied ? 'checkmark' : 'copy-outline'} size={20} color={copied ? '#4ade80' : '#f4f4f5'} />
-        </Pressable>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+          {canPreview && (
+            <Pressable
+              onPress={() => onPreviewHtml(langLabel === 'svg'
+                ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#09090b">${code}</body></html>`
+                : code, fileName || `${langLabel.toUpperCase()} preview`)}
+              hitSlop={10}
+              accessibilityLabel="Preview HTML"
+              style={{ flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: 'rgba(59,130,246,0.18)', borderWidth: 1, borderColor: 'rgba(96,165,250,0.4)', borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4 }}
+            >
+              <Ionicons name="play-outline" size={14} color="#93c5fd" />
+              <Text style={{ color: '#93c5fd', fontSize: 12, fontWeight: '700' }}>Preview</Text>
+            </Pressable>
+          )}
+          <Pressable onPress={copy} hitSlop={12} accessibilityLabel="Copy code" style={rich.codeCopyBtn}>
+            <Ionicons name={copied ? 'checkmark' : 'copy-outline'} size={20} color={copied ? '#4ade80' : '#f4f4f5'} />
+          </Pressable>
+        </View>
       </View>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={rich.codeScroll}>
         <View>
@@ -582,7 +647,7 @@ export function SpeakingBars({ color = '#60a5fa' }) {
 
 // Crisp Feather icon action bar with real working actions, press highlights,
 // active pill states, speechRate support, and a full More (...) menu.
-export function MessageActions({ text, onEdit, onRegenerate, speechRate = 1.0, compactUser = false }) {
+export function MessageActions({ text, onEdit, onRegenerate, speechRate = 1.0, compactUser = false, onFeedback, onTeach, onCorrect }) {
   const [copied, setCopied] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [reaction, setReaction] = useState(null); // 'up' | 'down' | null
@@ -633,6 +698,8 @@ export function MessageActions({ text, onEdit, onRegenerate, speechRate = 1.0, c
       [
         onRegenerate ? { text: 'Regenerate response', onPress: onRegenerate } : null,
         onEdit ? { text: 'Edit in composer', onPress: onEdit } : null,
+        onCorrect ? { text: 'Correct this answer', onPress: onCorrect } : null,
+        onTeach ? { text: 'Teach SixMinds', onPress: onTeach } : null,
         { text: speaking ? 'Stop reading' : 'Read aloud', onPress: toggleSpeak },
         { text: 'Copy text', onPress: copy },
         { text: 'Share', onPress: shareMsg },
@@ -678,7 +745,7 @@ export function MessageActions({ text, onEdit, onRegenerate, speechRate = 1.0, c
       </Pressable>
 
       <Pressable
-        onPress={() => setReaction((r) => (r === 'up' ? null : 'up'))}
+        onPress={() => { const next = reaction === 'up' ? null : 'up'; setReaction(next); if (onFeedback) onFeedback(next === 'up' ? 1 : 0); }}
         hitSlop={8}
         accessibilityLabel="Like response"
         style={({ pressed }) => [btnStyle(reaction === 'up', 'rgba(96,165,250,0.18)'), pressed && styles.actionPressed]}
@@ -687,7 +754,7 @@ export function MessageActions({ text, onEdit, onRegenerate, speechRate = 1.0, c
       </Pressable>
 
       <Pressable
-        onPress={() => setReaction((r) => (r === 'down' ? null : 'down'))}
+        onPress={() => { const next = reaction === 'down' ? null : 'down'; setReaction(next); if (onFeedback) onFeedback(next === 'down' ? -1 : 0); }}
         hitSlop={8}
         accessibilityLabel="Dislike response"
         style={({ pressed }) => [btnStyle(reaction === 'down', 'rgba(248,113,113,0.18)'), pressed && styles.actionPressed]}

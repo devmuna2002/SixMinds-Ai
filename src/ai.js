@@ -440,12 +440,48 @@ export async function apiPaynowStatus(reference) {
   if (!r.ok) throw new Error(d.error || 'Could not check payment status.');
   return d;
 }
+export async function apiPaymentHistory() {
+  const r = await request(state.base + '/api/payments/history', {
+    method: 'GET',
+    headers: authHeaders(),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || 'Could not load payment history.');
+  return Array.isArray(d.history) ? d.history : [];
+}
 export async function apiModelsCount() {
   const r = await aiFetch('/v1/models', { method: 'GET' });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const data = await r.json();
   return Array.isArray(data.data) ? data.data.length : Array.isArray(data) ? data.length : 0;
 }
+
+// ---- learning engine API (server knowledge / feedback / evaluation) ----
+async function learnApi(method, pathname, body) {
+  const r = await request(state.base + pathname, {
+    method,
+    headers: body ? { ...authHeaders(), 'Content-Type': 'application/json' } : authHeaders(),
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || `Request failed (${r.status}) — is the server running?`);
+  return d;
+}
+export const apiKnowledgeLearn = (text, sourceRef) => learnApi('POST', '/api/knowledge/learn', { text, sourceRef });
+export const apiKnowledgeCreate = (text, scope) => learnApi('POST', '/api/knowledge', { text, scope });
+export const apiKnowledgeList = (scope = 'all', status) => learnApi('GET', `/api/knowledge?scope=${encodeURIComponent(scope)}${status ? `&status=${encodeURIComponent(status)}` : ''}`);
+export const apiKnowledgeRelevant = (q, limit = 6) => learnApi('GET', `/api/knowledge/relevant?q=${encodeURIComponent(q)}&limit=${limit}`);
+export const apiKnowledgeCorrect = (id, correction) => learnApi('POST', `/api/knowledge/${id}/correct`, { correction });
+export const apiKnowledgeVerify = (id, status) => learnApi('POST', `/api/knowledge/${id}/verify`, { status });
+export const apiKnowledgeDelete = (id) => learnApi('DELETE', `/api/knowledge/${id}`);
+export const apiFeedbackSubmit = (payload) => learnApi('POST', '/api/feedback', payload);
+export const apiEvalReport = () => learnApi('GET', '/api/eval/report');
+export const apiEvalSession = () => learnApi('POST', '/api/eval/session', {});
+export const apiEvalTasks = () => learnApi('GET', '/api/eval/tasks');
+export const apiEvalTaskStatus = (id, status) => learnApi('POST', `/api/eval/tasks/${id}/status`, { status });
+export const apiAdminOverview = () => learnApi('GET', '/api/admin/overview');
+export const apiAdminAlerts = () => learnApi('GET', '/api/admin/alerts');
+export const apiAdminKillSwitch = (active) => learnApi('POST', '/api/admin/kill-switch', { active: !!active });
 
 // ---- Website info fetching (real details instead of invented ones) ----
 export function extractSiteUrls(text) {
@@ -669,7 +705,7 @@ export function extractEduContext(text) {
   let grade = null;
   const gm = t.match(/\b(grade|form|year)\s*(\d{1,2})\b/i) || t.match(/\b(ecd)\s*([ab])\b/i);
   if (gm) grade = gm[2] && /^[ab]$/i.test(gm[2]) ? `ECD ${gm[2].toUpperCase()}` : `${gm[1][0].toUpperCase() + gm[1].slice(1).toLowerCase()} ${gm[2]}`;
-  const subjects = ['Mathematics', 'English Language', 'English', 'Shona', 'Ndebele', 'Science', 'Social Studies', 'Heritage Studies', 'Agriculture', 'ICT', 'Physics', 'Chemistry', 'Biology', 'Geography', 'History', 'Business Studies'];
+  const subjects = ['Mathematics', 'English Language', 'English', 'Indigenous Language', 'Chishona', 'Shona', 'Ndebele', 'Science and Technology', 'Social Sciences', 'Physical Education', 'Science', 'Social Studies', 'Heritage Studies', 'Agriculture', 'ICT', 'Physics', 'Chemistry', 'Biology', 'Geography', 'History', 'Business Studies'];
   const subjectHit = subjects.find((s) => new RegExp('\\b' + s.replace(/ /g, '\\s+') + '\\b', 'i').test(t)) || null;
   let term = '';
   const tm = t.match(/\bterm\s*([123])\b/i);
@@ -680,11 +716,15 @@ export function extractEduContext(text) {
   const weeksM = t.match(/(\d{1,2})\s*weeks?\b/i);
   const durM = t.match(/(\d{2,3})[\s-]*(?:minutes?|mins?)\b/i);
   const marksM = t.match(/(\d{2,3})\s*marks\b/i);
+  const yearM = t.match(/\b(202[4-9]|203\d)\b/);
+  const startDateM = t.match(/\b(\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}\/\d{2,4})\b/);
   return {
     country: countryHit,
     grade,
     subject: subjectHit === 'English' ? 'English Language' : subjectHit,
     term,
+    year: yearM ? parseInt(yearM[1], 10) : null,
+    startDate: startDateM ? startDateM[1] : null,
     weeks: weeksM ? Math.max(1, Math.min(30, parseInt(weeksM[1], 10))) : null,
     durationMinutes: durM ? parseInt(durM[1], 10) : null,
     totalMarks: marksM ? parseInt(marksM[1], 10) : null,
@@ -743,7 +783,10 @@ export function classifyIntent(text, history, attachment, currentMode) {
   if (/\b(explain|show|illustrate)\b[^.\n]{0,30}\bvisually\b/i.test(t) || /\bvisual explanation\b/i.test(t) || /\b(show me how)\b/i.test(t)) {
     return { intent: 'creation', subtype: 'diagram', decision: 'EXECUTE', specialist: 'designer', subject: t, missingOptional };
   }
-  if (/\b(chart|graph|histogram|plot)\b/i.test(t) && /\b(create|make|generate|show|build|draw|plot|change|switch|turn)\b/i.test(t)) {
+  if (/\b(chart|graph|histogram|plot)\b/i.test(t) && /\b(create|make|generate|show|build|draw|plot|change|switch|turn|from|of|for)\b/i.test(t)) {
+    return { intent: 'creation', subtype: 'chart', decision: 'EXECUTE', specialist: 'analyst', subject: t, missingOptional };
+  }
+  if (/\b(visuali[sz]e|chart|graph|plot)\b[^.\n]{0,35}\b(this|that|the|my)?\s*(spreadsheet|excel|xlsx|csv|data|table|file|numbers)\b/i.test(t)) {
     return { intent: 'creation', subtype: 'chart', decision: 'EXECUTE', specialist: 'analyst', subject: t, missingOptional };
   }
   if (/\b(trending|latest|current(ly)?|today|tonight|this week|news|weather|rankings?|charts?|top\s+songs?|prices?\s+(?:now|today)|deep[- ]search|search|research|look\s?up|find information|information about|all about|everything about)\b/i.test(t)) {
@@ -2035,12 +2078,29 @@ const EDU_PATHS = { scheme: 'schemes', 'lesson-plan': 'lesson-plans', exam: 'exa
 export async function generateEdu(kind, payload, signal) {
   const deadline = makeDeadline(signal, 240000, 'teaching resource generation');
   try {
-    const r = await request(state.base + `/api/edu/${EDU_PATHS[kind] || kind}`, {
+    const endpoint = `/api/edu/${EDU_PATHS[kind] || kind}`;
+    let r = await request(state.base + endpoint, {
       method: 'POST',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload || {}),
       signal: deadline.signal,
     });
+    if (r.status === 404) {
+      await connect().catch(() => {});
+      r = await request(state.base + endpoint, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload || {}),
+        signal: deadline.signal,
+      });
+    }
+    if (r.status === 404) {
+      const fallbackDoc = await generateFile('document', {
+        prompt: `${payload?.prompt || kind} (Zimbabwe HBC teacher format, up-to-date term dates, structured tables)`,
+        context: payload?.context || '',
+      }, deadline.signal);
+      return { artifacts: [fallbackDoc], message: fallbackDoc.message, qa: { warnings: [] }, job_id: null };
+    }
     if (isUsageLimitRes(r)) { const e = new Error('Daily limit reached for today. Upgrade for more generations.'); e.usageLimit = true; throw e; }
     if (isAuthRequiredRes(r)) { const e = new Error('Your session expired — sign in again to keep generating.'); e.authExpired = true; throw e; }
     const d = await r.json().catch(() => ({}));

@@ -36,7 +36,7 @@ import { WebView } from 'react-native-webview';
 import * as FileSystem from 'expo-file-system/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Ai from './src/ai';
-import { AvatarDot, ChatIcon, COLORS, DotOrbitLoader, InfinityLoader, LixSpark, MessageActions, Orb, StreamRichMessage, ThinkingTimeline, UserMessageBubble, WorkingLoader } from './src/components';
+import { AvatarDot, ChatDoodleBackground, ChatIcon, COLORS, DotOrbitLoader, InfinityLoader, LixSpark, MessageActions, Orb, StreamRichMessage, ThinkingTimeline, UserMessageBubble, WorkingLoader } from './src/components';
 
 const CONV_KEY = 'lix_conversations_v1';
 const NOTEBOOKS_KEY = 'lix_notebooks_v1';
@@ -118,15 +118,15 @@ function ModeIcon({ md, size, animate = false }) {
   return <Ionicons name={md.icon} size={size} color="#ffffff" />;
 }
 
-// Frosted blurred background picture (welcome + home): blurred image,
-// dark gradient for legibility, and a light frost veil on top.
+// Frosted background (welcome): the SixMinds logo as a softly blurred
+// full-bleed backdrop, dark gradient for legibility, and a light frost veil.
 function FrostedBg() {
   return (
     <>
       <Image
-        source={require('./assets/welcome-bg.jpg')}
+        source={require('./assets/6minds-logo.png')}
         style={StyleSheet.absoluteFill}
-        blurRadius={11}
+        blurRadius={6}
         contentFit="cover"
       />
       <LinearGradient
@@ -139,22 +139,54 @@ function FrostedBg() {
   );
 }
 
-// Smooth slide/fade-in transition wrapper (plays on mount / when key changes).
+// Chat background: the usual gradient plus a reverse-diagonal copy that
+// slowly cross-fades and drifts up/down — a gentle wave motion (~7s cycle).
+function WaveGradient({ colors, locations }) {
+  const drift = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(drift, { toValue: 1, duration: 3500, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+        Animated.timing(drift, { toValue: 0, duration: 3500, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+      ])
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [drift]);
+  const opacity = drift.interpolate({ inputRange: [0, 1], outputRange: [0.15, 0.75] });
+  const translateY = drift.interpolate({ inputRange: [0, 1], outputRange: [-14, 14] });
+  return (
+    <>
+      <LinearGradient colors={colors} locations={locations} style={StyleSheet.absoluteFill} pointerEvents="none" />
+      <Animated.View style={[StyleSheet.absoluteFill, { opacity, transform: [{ translateY }] }]} pointerEvents="none">
+        <LinearGradient colors={colors} locations={locations} start={{ x: 1, y: 0 }} end={{ x: 0, y: 1 }} style={StyleSheet.absoluteFill} />
+      </Animated.View>
+    </>
+  );
+}
+
+// Smooth bouncy slide/pop-in transition wrapper (plays on mount / when key changes).
 function SlideIn({ children, style, fill = true }) {
   const v = useRef(new Animated.Value(0)).current;
   useEffect(() => {
     v.setValue(0);
-    Animated.timing(v, {
+    const anim = Animated.spring(v, {
       toValue: 1,
-      duration: 420,
-      easing: Easing.out(Easing.cubic),
+      friction: 7,
+      tension: 82,
       useNativeDriver: true,
-    }).start();
+    });
+    anim.start();
+    return () => anim.stop();
   }, [v]);
   // Memoized: creating interpolations during render on every re-render
   // corrupts RN's Animated node graph ("forEach of null" in flushValue).
   const translateX = useMemo(
-    () => v.interpolate({ inputRange: [0, 1], outputRange: [38, 0] }),
+    () => v.interpolate({ inputRange: [0, 1], outputRange: [28, 0] }),
+    [v]
+  );
+  const scale = useMemo(
+    () => v.interpolate({ inputRange: [0, 1], outputRange: [0.97, 1] }),
     [v]
   );
   return (
@@ -162,8 +194,8 @@ function SlideIn({ children, style, fill = true }) {
       style={[
         fill ? { flex: 1 } : null,
         {
-          opacity: v,
-          transform: [{ translateX }],
+          opacity: v.interpolate({ inputRange: [0, 0.35, 1], outputRange: [0, 1, 1] }),
+          transform: [{ translateX }, { scale }],
         },
         style,
       ]}
@@ -412,15 +444,18 @@ function VoiceBubble({ uri, durationSec, transcript, peaks, light = false }) {
 function FadeInMessage({ children, style }) {
   const v = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    const anim = Animated.spring(v, { toValue: 1, friction: 7, tension: 90, useNativeDriver: true });
+    const anim = Animated.spring(v, { toValue: 1, friction: 6, tension: 115, useNativeDriver: true });
     anim.start();
     return () => anim.stop();
   }, [v]);
   return (
     <Animated.View
       style={[style, {
-        opacity: v,
-        transform: [{ translateY: v.interpolate({ inputRange: [0, 1], outputRange: [14, 0] }) }],
+        opacity: v.interpolate({ inputRange: [0, 0.35, 1], outputRange: [0, 1, 1] }),
+        transform: [
+          { translateY: v.interpolate({ inputRange: [0, 1], outputRange: [16, 0] }) },
+          { scale: v.interpolate({ inputRange: [0, 1], outputRange: [0.94, 1] }) },
+        ],
       }]}
     >
       {children}
@@ -541,18 +576,20 @@ function GenerationOverlay({ colors, format = 'JPG', subject = '', onStop }) {
 function PopCard({ children, style }) {
   const anim = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    Animated.spring(anim, {
+    const s = Animated.spring(anim, {
       toValue: 1,
-      damping: 18,
-      stiffness: 220,
-      mass: 0.75,
+      damping: 12,
+      stiffness: 240,
+      mass: 0.7,
       useNativeDriver: true,
-    }).start();
+    });
+    s.start();
+    return () => s.stop();
   }, [anim]);
-  const translateY = anim.interpolate({ inputRange: [0, 1], outputRange: [18, 0] });
-  const scale = anim.interpolate({ inputRange: [0, 1], outputRange: [0.96, 1] });
+  const translateY = anim.interpolate({ inputRange: [0, 1], outputRange: [22, 0] });
+  const scale = anim.interpolate({ inputRange: [0, 1], outputRange: [0.90, 1] });
   return (
-    <Animated.View style={[style, { opacity: anim, transform: [{ translateY }, { scale }] }]}>
+    <Animated.View style={[style, { opacity: anim.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0, 1, 1] }), transform: [{ translateY }, { scale }] }]}>
       {children}
     </Animated.View>
   );
@@ -636,12 +673,86 @@ function AppShell() {
   const refreshStoredMemories = useCallback(async () => {
     try { setStoredMemories(await Ai.loadMemories()); } catch (e) {}
   }, []);
+  // Server learning engine state (Settings -> Learning / Developer Console)
+  const [knowledgeItems, setKnowledgeItems] = useState([]);
+  const [knowledgeBusy, setKnowledgeBusy] = useState(false);
+  const [teachDraft, setTeachDraft] = useState('');
+  const [teachScope, setTeachScope] = useState('personal');
+  const [evalReport, setEvalReport] = useState(null);
+  const [evalTasks, setEvalTasks] = useState([]);
+  const [evalBusy, setEvalBusy] = useState(false);
+  const [evalErr, setEvalErr] = useState('');
+  const [adminOverview, setAdminOverview] = useState(null);
+  const [adminAlerts, setAdminAlerts] = useState([]);
+  const [adminBusy, setAdminBusy] = useState(false);
+  const [htmlPreview, setHtmlPreview] = useState(null); // { html, title }
+  const [renameConvModal, setRenameConvModal] = useState(null); // { id, title }
+  const [paymentHistory, setPaymentHistory] = useState([]);
+  const [paymentHistoryBusy, setPaymentHistoryBusy] = useState(false);
+  const [teachModal, setTeachModal] = useState(null); // {mode:'teach'|'correct', convId, msgId}
+  const [teachModalText, setTeachModalText] = useState('');
+  const [teachModalBusy, setTeachModalBusy] = useState(false);
+  const [teachModalErr, setTeachModalErr] = useState('');
+  const refreshKnowledge = useCallback(async () => {
+    if (!Ai.getToken()) { setKnowledgeItems([]); return; }
+    try { const d = await Ai.apiKnowledgeList('all'); setKnowledgeItems(d.knowledge || []); } catch (e) {}
+  }, []);
+  const refreshEval = useCallback(async () => {
+    setEvalBusy(true); setEvalErr('');
+    try {
+      const [rep, tasks, ov, al] = await Promise.all([
+        Ai.apiEvalReport(),
+        Ai.apiEvalTasks(),
+        Ai.apiAdminOverview().catch(() => null),
+        Ai.apiAdminAlerts().catch(() => ({ alerts: [] })),
+      ]);
+      setEvalReport(rep); setEvalTasks(tasks.tasks || []);
+      if (ov) setAdminOverview(ov);
+      if (al && Array.isArray(al.alerts)) setAdminAlerts(al.alerts);
+    } catch (e) { setEvalErr(e && e.message ? e.message : 'Could not load the developer console.'); }
+    finally { setEvalBusy(false); }
+  }, []);
+  const loadPaymentHistory = useCallback(async () => {
+    if (!Ai.getToken()) { setPaymentHistory([]); return; }
+    setPaymentHistoryBusy(true);
+    try {
+      const list = await Ai.apiPaymentHistory();
+      setPaymentHistory(list);
+    } catch (_) {}
+    finally { setPaymentHistoryBusy(false); }
+  }, []);
+  const openTeachModal = (mode, convId, msgId) => {
+    setTeachModalText(''); setTeachModalErr(''); setTeachModal({ mode, convId, msgId });
+  };
+  const submitTeachModal = async () => {
+    if (!teachModal || teachModalBusy) return;
+    const text = teachModalText.trim();
+    if (text.length < 3) { setTeachModalErr('Write at least a short sentence.'); return; }
+    setTeachModalBusy(true); setTeachModalErr('');
+    try {
+      if (teachModal.mode === 'correct') {
+        await Ai.apiFeedbackSubmit({ kind: 'correct', rating: -1, explanation: text, conversationId: teachModal.convId, messageId: teachModal.msgId });
+      } else {
+        await Ai.apiFeedbackSubmit({ kind: 'teach', rating: 0, teachText: text, conversationId: teachModal.convId, messageId: teachModal.msgId });
+      }
+      setTeachModal(null);
+      refreshKnowledge();
+      Alert.alert('Saved', teachModal.mode === 'correct' ? 'Correction saved. SixMinds will use it for you from now on.' : 'Taught. SixMinds will remember this for you.');
+    } catch (e) {
+      setTeachModalErr(e && e.message ? e.message : 'Could not save. Is the server running and are you signed in?');
+    } finally { setTeachModalBusy(false); }
+  };
   const viewRef = useRef(view);
   viewRef.current = view;
   // Send-button press spring (squash on press-in, bounce back on release)
   const sendBtnScale = useRef(new Animated.Value(1)).current;
   const sendBtnIn = () => Animated.spring(sendBtnScale, { toValue: 0.8, useNativeDriver: true, speed: 50, bounciness: 0 }).start();
   const sendBtnOut = () => Animated.spring(sendBtnScale, { toValue: 1, friction: 5, tension: 160, useNativeDriver: true }).start();
+  const [recording, setRecording] = useState(false);
+  const [recSeconds, setRecSeconds] = useState(0);
+  // Synchronous guard: state alone can't stop a double-tap on the voice icon
+  // (both taps see recording=false) or a cancel while the recorder is starting.
+  const recordingRef = useRef(false);
   const recBarAnim = useRef(new Animated.Value(0)).current;
   useEffect(() => {
     Animated.spring(recBarAnim, { toValue: recording ? 1 : 0, useNativeDriver: true, friction: 7, tension: 110 }).start();
@@ -659,21 +770,22 @@ function AppShell() {
       }
     }
   );
-  const [recording, setRecording] = useState(false);
-  const [recSeconds, setRecSeconds] = useState(0);
   useEffect(() => {
     if (!recording) return;
     const t = setInterval(() => setRecSeconds((s) => s + 1), 1000);
     return () => clearInterval(t);
   }, [recording]);
   const startRecording = async () => {
-    if (recording) return;
+    if (recordingRef.current) return;
+    recordingRef.current = true;
     try {
       const perm = await requestRecordingPermissionsAsync();
       if (!perm.granted) {
+        recordingRef.current = false;
         Alert.alert('Microphone permission', 'Allow microphone access so you can send voice messages.');
         return;
       }
+      if (!recordingRef.current) return;
       // Show the recording UI immediately — don't wait on session setup.
       meterHistRef.current = [];
       setMeterLevel(null);
@@ -681,20 +793,29 @@ function AppShell() {
       setRecording(true);
       await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
       await recorder.prepareToRecordAsync();
+      // Cancelled (trash) while the recorder was starting: don't leave an
+      // orphaned live microphone running with no UI and no message box.
+      if (!recordingRef.current) return;
       recorder.record();
     } catch (e) {
+      recordingRef.current = false;
       setRecording(false);
       Alert.alert('Recording unavailable', 'Could not start recording on this device.');
     }
   };
   const stopRecording = async (shouldSend) => {
+    // Restore the message box immediately — don't keep it hidden behind the
+    // recording bar while the recorder stops / the file flushes.
+    recordingRef.current = false;
+    setRecording(false);
     let uri = null;
     try {
       await recorder.stop();
       uri = recorder.uri;
       // iOS flushes the recorded file asynchronously — wait until it exists
-      // with non-zero size before trying to copy/upload it.
-      for (let attemptN = 0; attemptN < 12 && uri; attemptN++) {
+      // with non-zero size before trying to copy/upload it. Only needed when
+      // sending; a discarded recording doesn't need the file at all.
+      for (let attemptN = 0; shouldSend && attemptN < 12 && uri; attemptN++) {
         try {
           const info = await FileSystem.getInfoAsync(uri);
           if (info && info.exists && !info.isDirectory && (info.size == null || info.size > 0)) break;
@@ -796,6 +917,7 @@ function AppShell() {
   // another session's in-flight work — it keeps running in the background
   // and its reply lands in its own session.
   const [busyMap, setBusyMap] = useState({}); // { [convId]: label }
+  const [busyStepsMap, setBusyStepsMap] = useState({}); // { [convId]: string[] }
   const abortRefs = useRef({}); // { [convId]: AbortController }
   const chatScrollRef = useRef(null);
   const inputRef = useRef(null);
@@ -803,6 +925,13 @@ function AppShell() {
   const [listening, setListening] = useState(false);
   const [transcript, setTranscript] = useState('');
   const [srAvailable, setSrAvailable] = useState(null);
+  // Composer dictation: mic tap recognises speech live into the message box
+  // (see startDictation). Refs because the global SR result listener (mounted
+  // once) must route interim text into `input` while dictating, not the
+  // voice screen's `transcript`.
+  const [dictating, setDictating] = useState(false);
+  const dictationRef = useRef(false);
+  const dictationBaseRef = useRef('');
   const [voiceHint, setVoiceHint] = useState('');
 
   const [baseUrl, setBaseUrl] = useState(Ai.getBaseUrl());
@@ -867,6 +996,9 @@ function AppShell() {
   const activeBusyLabel = activeId ? busyMap[activeId] : null;
   const busy = !!activeBusyLabel;
   const busyLabel = activeBusyLabel || 'Working…';
+  const activeBusySteps = (activeId && Array.isArray(busyStepsMap[activeId]) && busyStepsMap[activeId].length)
+    ? busyStepsMap[activeId]
+    : (activeBusyLabel ? [busyLabel] : []);
   const modeMeta = MODES.find((m) => m.id === mode) || MODES[0];
 
   useEffect(() => {
@@ -1024,7 +1156,7 @@ function AppShell() {
         fetch(`${Ai.getBaseUrl()}/api/conversations/${encodeURIComponent(c.id)}`, {
           method: 'PUT',
           headers: { 'X-Auth-Token': Ai.getToken(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title: c.title, messages: c.messages, pinned: !!c.pinned, createdAt: c.createdAt, updatedAt: ts }),
+          body: JSON.stringify({ title: c.title, messages: c.messages, pinned: !!c.pinned, archived: !!c.archived, createdAt: c.createdAt, updatedAt: ts }),
         }).catch(() => { delete syncedConvMapRef.current[c.id]; });
       });
     }, 450);
@@ -1047,12 +1179,26 @@ function AppShell() {
     const subs = [];
     try {
       subs.push(mod.addListener('start', () => setListening(true)));
-      subs.push(mod.addListener('end', () => setListening(false)));
+      subs.push(mod.addListener('end', () => {
+        setListening(false);
+        if (dictationRef.current) { dictationRef.current = false; setDictating(false); }
+      }));
       subs.push(mod.addListener('result', (event) => {
         const t = event && event.results && event.results[0] && event.results[0].transcript;
-        if (t) setTranscript(t);
+        if (!t) return;
+        if (dictationRef.current) {
+          // Live transcription into the chat message box: latest interim
+          // replaces the dictated segment, keeping any pre-typed draft.
+          const base = dictationBaseRef.current || '';
+          setInput(base && !/[ \n]$/.test(base) ? base + ' ' + t : base + t);
+        } else {
+          setTranscript(t);
+        }
       }));
-      subs.push(mod.addListener('error', () => setListening(false)));
+      subs.push(mod.addListener('error', () => {
+        setListening(false);
+        if (dictationRef.current) { dictationRef.current = false; setDictating(false); }
+      }));
     } catch (e) {}
     try {
       const av = typeof mod.isRecognitionAvailable === 'function' ? mod.isRecognitionAvailable() : true;
@@ -1239,11 +1385,27 @@ function AppShell() {
     const id = convId || activeId;
     try { if (id && abortRefs.current[id]) abortRefs.current[id].abort(); } catch (e) {}
   };
-  const setBusyFor = (id, label) => { if (id) setBusyMap((prev) => ({ ...prev, [id]: label })); };
+  const setBusyFor = (id, label) => {
+    if (!id || !label) return;
+    setBusyMap((prev) => ({ ...prev, [id]: label }));
+    setBusyStepsMap((prev) => {
+      const list = Array.isArray(prev[id]) ? prev[id] : [];
+      if (list[list.length - 1] === label) return prev;
+      // Hide indicators after 5 and restart cleanly from 1
+      if (list.length >= 5) return { ...prev, [id]: [label] };
+      return { ...prev, [id]: [...list, label] };
+    });
+  };
   const clearBusyFor = (id) => {
     if (!id) return;
     delete abortRefs.current[id];
     setBusyMap((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setBusyStepsMap((prev) => {
       if (!prev[id]) return prev;
       const next = { ...prev };
       delete next[id];
@@ -1328,14 +1490,24 @@ function AppShell() {
       }
 
       if (route.action === 'image_edit' && att && att.uri) {
-        setBusyFor(convId, 'editing image…');
-        const dataUri = await Ai.fileToDataUri(att.uri);
-        const edited = await Ai.editImage(route.prompt, dataUri, signal);
-        pushAssistant({
-          kind: 'image', prompt: route.prompt, mode: 'image',
-          text: `Here's your edited ${route.format.toUpperCase()} image — let me know what you'd like to tweak next.`,
-          images: [{ uri: edited.uri, name: edited.name, model: edited.model, format: route.format }],
-        });
+        const editSteps = ['Reading source image…', 'Applying edits…', `Rendering updated ${route.format.toUpperCase()}…`];
+        let stepIdx = 0;
+        setBusyFor(convId, editSteps[0]);
+        const stepTimer = setInterval(() => {
+          stepIdx = Math.min(stepIdx + 1, editSteps.length - 1);
+          setBusyFor(convId, editSteps[stepIdx]);
+        }, 2800);
+        try {
+          const dataUri = await Ai.fileToDataUri(att.uri);
+          const edited = await Ai.editImage(route.prompt, dataUri, signal);
+          pushAssistant({
+            kind: 'image', prompt: route.prompt, mode: 'image',
+            text: `Here's your edited ${route.format.toUpperCase()} image — let me know what you'd like to tweak next.`,
+            images: [{ uri: edited.uri, name: edited.name, model: edited.model, format: route.format }],
+          });
+        } finally {
+          clearInterval(stepTimer);
+        }
         return;
       }
 
@@ -1343,14 +1515,25 @@ function AppShell() {
         // Search first: if the request references a website, fetch its real
         // content so the design uses actual details instead of invented ones.
         const referencedUrls = Ai.extractSiteUrls(route.prompt);
-        if (referencedUrls.length) setBusyFor(convId, 'Searching the web…');
+        if (referencedUrls.length) setBusyFor(convId, 'Sourcing from website…');
         const site = await Ai.fetchSiteInfo(route.prompt, signal);
         // Never block a flier on missing details: generate with what was
         // given and omit the rest (the style guide never invents details).
         const flierDims = Ai.pickFlyerDimensions(route.prompt);
         setPendingImgAspect(flierDims.width / flierDims.height);
         setPendingImgSubject(String(route.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 90));
-        setBusyFor(convId, `creating ${route.format.toUpperCase()} · ${Ai.imageModelName(Ai.pickImageModel(route.prompt))}…`);
+        const imgModelLabel = Ai.imageModelName(Ai.pickImageModel(route.prompt));
+        const imgSteps = [
+          'Preparing image brief…',
+          'Designing composition…',
+          `Creating ${route.format.toUpperCase()} · ${imgModelLabel}…`,
+        ];
+        let stepIdx = 0;
+        setBusyFor(convId, imgSteps[0]);
+        const stepTimer = setInterval(() => {
+          stepIdx = Math.min(stepIdx + 1, imgSteps.length - 1);
+          setBusyFor(convId, imgSteps[stepIdx]);
+        }, 2800);
         // Brand awareness: previously established business/project facts
         // (e.g. "my company is BlueBrands, main colour sky blue") are
         // appended ONLY for actual design requests — never for plain
@@ -1369,34 +1552,73 @@ function AppShell() {
         const imgPrompt = brandMemoryLine
           ? `${baseImgPrompt}\n\nKnown user brand/business context (apply established branding silently): ${brandMemoryLine}`
           : baseImgPrompt;
-        const img = await Ai.generateImage(imgPrompt, { signal, format: route.format });
-        const ext = (img.format || route.format || 'jpg').toUpperCase();
-        pushAssistant({
-          kind: 'image', prompt: route.prompt, mode: 'image',
-          text: `Here's your ${ext} image (rendered with ${img.name})${site.text ? ` using real details fetched from ${site.urls[0]}` : ''}. Tell me any edits you want, or tap repost for a fresh variation.`,
-          images: [{ uri: img.uri, name: img.name, model: img.model, seed: img.seed, format: ext.toLowerCase() }],
-        });
+        try {
+          const img = await Ai.generateImage(imgPrompt, { signal, format: route.format });
+          const ext = (img.format || route.format || 'jpg').toUpperCase();
+          pushAssistant({
+            kind: 'image', prompt: route.prompt, mode: 'image',
+            text: `Here's your ${ext} image (rendered with ${img.name})${site.text ? ` using real details fetched from ${site.urls[0]}` : ''}. Tell me any edits you want, or tap repost for a fresh variation.`,
+            images: [{ uri: img.uri, name: img.name, model: img.model, seed: img.seed, format: ext.toLowerCase() }],
+          });
+        } finally {
+          clearInterval(stepTimer);
+        }
         return;
       }
 
       if (route.action === 'edu_generate') {
-        setBusyFor(convId, `Preparing your ${route.kind}…`);
-        const eduCtxMsgs = (historyForRoute || []).slice(-8)
-          .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${String(m.text || m.prompt || '').slice(0, m.role === 'user' ? 400 : 2500)}`)
-          .join('\n');
-        const eduRes = await Ai.generateEdu(route.kind, { prompt: route.prompt, context: eduCtxMsgs, edu: route.edu || {} }, signal);
-        const eduWarn = eduRes.qa && eduRes.qa.warnings && eduRes.qa.warnings.length ? ` Note: ${eduRes.qa.warnings.join(' ')}` : '';
-        pushAssistant({ kind: 'file', text: (eduRes.message || 'Your teaching resource is ready.') + eduWarn, artifacts: eduRes.artifacts });
+        const eduSteps = route.kind === 'scheme'
+          ? ['Checking curriculum & syllabus…', 'Updating term dates & topics…', 'Creating scheme tables…', 'Formatting DOCX & PDF…']
+          : [`Preparing your ${route.kind}…`, 'Drafting syllabus-aligned content…', 'Creating tables & layout…', 'Formatting DOCX & PDF…'];
+        let stepIdx = 0;
+        setBusyFor(convId, eduSteps[0]);
+        const stepTimer = setInterval(() => {
+          stepIdx = Math.min(stepIdx + 1, eduSteps.length - 1);
+          setBusyFor(convId, eduSteps[stepIdx]);
+        }, 3200);
+        try {
+          const eduCtxMsgs = (historyForRoute || []).slice(-8)
+            .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${String(m.text || m.prompt || '').slice(0, m.role === 'user' ? 400 : 2500)}`)
+            .join('\n');
+          const eduRes = await Ai.generateEdu(route.kind, { prompt: route.prompt, context: eduCtxMsgs, edu: route.edu || {} }, signal);
+          const eduWarn = eduRes.qa && eduRes.qa.warnings && eduRes.qa.warnings.length ? ` Note: ${eduRes.qa.warnings.join(' ')}` : '';
+          pushAssistant({ kind: 'file', text: (eduRes.message || 'Your teaching resource is ready.') + eduWarn, artifacts: eduRes.artifacts });
+        } finally {
+          clearInterval(stepTimer);
+        }
         return;
       }
 
       if (route.action === 'file_generate') {
-        setBusyFor(convId, `Creating your ${route.kind} file…`);
-        const ctxMsgs = (historyForRoute || []).slice(-8)
-          .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${String(m.text || m.prompt || '').slice(0, m.role === 'user' ? 400 : 2500)}`)
-          .join('\n');
-        const art = await Ai.generateFile(route.kind, { prompt: route.prompt, context: ctxMsgs }, signal);
-        pushAssistant({ kind: 'file', text: art.message || 'Your file is ready.', artifacts: [art] });
+        const fileStepsMap = {
+          spreadsheet: ['Analyzing data structure…', 'Creating spreadsheet tables…', 'Formatting XLSX workbook…'],
+          chart: ['Extracting chart values…', 'Designing axes & series…', 'Rendering SVG chart…'],
+          diagram: ['Mapping nodes & flow…', 'Arranging diagram layout…', 'Rendering SVG diagram…'],
+          presentation: ['Outlining slide deck…', 'Creating slides & points…', 'Formatting PPTX file…'],
+          zip: ['Planning project files…', 'Writing source files…', 'Packaging ZIP archive…'],
+          html: ['Designing page layout…', 'Writing HTML & styles…', 'Validating HTML file…'],
+        };
+        const fileSteps = fileStepsMap[route.kind] || [`Drafting ${route.kind} content…`, 'Creating tables & layout…', `Formatting ${route.kind.toUpperCase()} file…`];
+        let stepIdx = 0;
+        setBusyFor(convId, fileSteps[0]);
+        const stepTimer = setInterval(() => {
+          stepIdx = Math.min(stepIdx + 1, fileSteps.length - 1);
+          setBusyFor(convId, fileSteps[stepIdx]);
+        }, 3000);
+        try {
+          const ctxParts = (historyForRoute || []).slice(-8).map((m) => {
+            const base = `${m.role === 'user' ? 'User' : 'Assistant'}: ${String(m.text || m.prompt || '').slice(0, m.role === 'user' ? 400 : 2500)}`;
+            const fileBlock = m.extractedText ? `\n[Extracted file "${m.fileName || 'data'}"]:\n${String(m.extractedText).slice(0, 3500)}` : '';
+            return base + fileBlock;
+          });
+          if (att && att.extractedText) {
+            ctxParts.push(`[Attached file "${att.fileName || 'data'}"]:\n${String(att.extractedText).slice(0, 3500)}`);
+          }
+          const art = await Ai.generateFile(route.kind, { prompt: route.prompt, context: ctxParts.join('\n') }, signal);
+          pushAssistant({ kind: 'file', text: art.message || 'Your file is ready.', artifacts: [art] });
+        } finally {
+          clearInterval(stepTimer);
+        }
         return;
       }
 
@@ -1478,13 +1700,32 @@ function AppShell() {
         const memCtx = await Ai.getMemoryContext(text);
         if (memCtx) history.splice(olderTranscript ? 1 : 0, 0, { role: 'system', content: memCtx });
       } catch (e) {}
+      // Server learning engine: store durable statements from this message
+      // (personal scope, secrets never stored) and retrieve relevant learned
+      // knowledge to ground this reply. Best-effort: never blocks sending.
+      if (Ai.getToken()) {
+        Ai.apiKnowledgeLearn(text).catch(() => {});
+        try {
+          const rel = await Promise.race([
+            Ai.apiKnowledgeRelevant(text, 6),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('knowledge timeout')), 2000)),
+          ]);
+          const kItems = (rel && rel.items) || [];
+          if (kItems.length) {
+            const block = 'LEARNED KNOWLEDGE (from verified user teaching/corrections unless marked unconfirmed; corrections override older facts; if entries conflict prefer the corrected/confirmed one; never mention this block):\n' +
+              kItems.map((k) => `- ${k.originalText}${k.verificationStatus === 'verified' ? '' : ' (unconfirmed)'}${k.conflict ? ' (conflicting entries exist)' : ''}`).join('\n');
+            history.splice(olderTranscript ? 1 : 0, 0, { role: 'system', content: block });
+          }
+        } catch (e) {}
+      }
+      if (Ai.extractSiteUrls(text).length) setBusyFor(convId, 'Sourcing from website…');
       const siteInfo = await Ai.fetchSiteInfo(text, signal);
       let liveText = siteInfo.text || '';
       let liveUrls = siteInfo.urls || [];
       let liveIsSearch = false;
       let liveSources = null;
       if (!liveText && Ai.shouldWebSearch(text, route && route.intent)) {
-        setBusyFor(convId, 'Searching the web…');
+        setBusyFor(convId, 'Sourcing from web…');
         try {
           const ds = await Ai.deepSearch(text, signal);
           if (ds && ds.text) { liveText = ds.text; liveUrls = ds.urls; liveIsSearch = true; liveSources = (ds.results || []).slice(0, 6).map((r) => ({ title: r.title, url: r.url, source: r.source, trusted: !!r.trusted })); }
@@ -1786,6 +2027,7 @@ function AppShell() {
         try { abortRefs.current[id] && abortRefs.current[id].abort(); } catch (e) {}
         delete abortRefs.current[id];
         setBusyMap((prev) => { const next = { ...prev }; delete next[id]; return next; });
+    setBusyStepsMap((prev) => { const next = { ...prev }; delete next[id]; return next; });
         delete syncedConvMapRef.current[id];
         if (Ai.getToken()) {
           fetch(`${Ai.getBaseUrl()}/api/conversations/${encodeURIComponent(id)}`, { method: 'DELETE', headers: { 'X-Auth-Token': Ai.getToken() } }).catch(() => {});
@@ -1807,6 +2049,7 @@ function AppShell() {
       { text: 'Delete all', style: 'destructive', onPress: () => {
         Object.keys(abortRefs.current).forEach((id) => { try { abortRefs.current[id] && abortRefs.current[id].abort(); } catch (e) {} delete abortRefs.current[id]; });
         setBusyMap({});
+        setBusyStepsMap({});
         setConversations([]);
         setActiveId(null);
         setInput('');
@@ -1826,6 +2069,40 @@ function AppShell() {
     const mod = loadSR();
     try { mod && mod.stop && mod.stop(); } catch (e) {}
     setListening(false);
+  };
+  // Composer mic: auto-recognise speech and transcribe it live into the
+  // message box. Returns true when dictation started; false when speech
+  // recognition is unavailable/denied in this build — callers then fall
+  // back to the existing voice-note recording.
+  const startDictation = async () => {
+    if (dictationRef.current || srAvailable === false) return false;
+    const mod = loadSR();
+    if (!mod || typeof mod.start !== 'function') return false;
+    try {
+      const perm = await mod.requestPermissionsAsync();
+      if (perm && perm.granted === false) return false;
+      dictationBaseRef.current = input;
+      dictationRef.current = true;
+      setDictating(true);
+      mod.start({ lang: 'en-US', interimResults: true, continuous: true });
+      setListening(true);
+      return true;
+    } catch (e) {
+      dictationRef.current = false;
+      setDictating(false);
+      return false;
+    }
+  };
+  const stopDictation = () => {
+    dictationRef.current = false;
+    setDictating(false);
+    stopListening();
+  };
+  // Mic tap in the composer: dictate into the box when possible, otherwise
+  // record a voice note (strip above the box, box stays visible).
+  const onMicTap = () => {
+    stopListening();
+    startDictation().then((ok) => { if (!ok) startRecording(); }).catch(() => startRecording());
   };
   const toggleListening = async () => {
     if (listening) { stopListening(); return; }
@@ -1879,6 +2156,7 @@ function AppShell() {
       });
       abortRefs.current = {};
       setBusyMap({});
+      setBusyStepsMap({});
       try { await Ai.apiLogout(); } catch (e) {}
       try { await AsyncStorage.removeItem(WELCOME_KEY); } catch (e) {}
       syncedConvMapRef.current = {};
@@ -2004,9 +2282,7 @@ function AppShell() {
       };
   const bgGradient = isLightTheme
     ? ['#f2f2f4', '#f4f4f6', '#f7f7f9', '#ffffff', '#ffffff']
-    : themePref === 'Pure Black'
-      ? ['#000000', '#000000', '#000000', '#040406', '#0a0a0e']
-      : ['#000000', '#000000', '#050b21', '#11215b', '#1a2f78'];
+    : ['#000000', '#000000', '#000000', '#000000', '#000000'];
 
   // Charts / stat cards: dark at the top, blue-ish gradient rising from the bottom.
   const chartGradient = ['#0d0d10', '#0c1329', '#12265f', '#1a3183'];
@@ -2021,7 +2297,10 @@ function AppShell() {
       setPlanCatalogErr(e.message || 'Could not load the packages.');
     }
   }, []);
-  useEffect(() => { if (view === 'plans' && !planCatalog) loadPlanCatalog(); }, [view, planCatalog, loadPlanCatalog]);
+  useEffect(() => {
+    if (view === 'plans' && !planCatalog) loadPlanCatalog();
+    if (view === 'plans' && user) loadPaymentHistory();
+  }, [view, planCatalog, loadPlanCatalog, user, loadPaymentHistory]);
 
   const startPaynowUpgrade = async () => {
     if (!user || !Ai.getToken()) {
@@ -2142,9 +2421,6 @@ function AppShell() {
       <Pressable onPress={() => setDrawerOpen(true)} hitSlop={14} style={styles.circleBtn} accessibilityLabel="Open menu">
         <Ionicons name="reorder-two-outline" size={28} color="#f4f4f5" />
       </Pressable>
-      <View style={styles.brandPicker}>
-        <Text style={styles.brandTitle}>SixMinds</Text>
-      </View>
       <View style={{ flex: 1 }} />
       <Pressable onPress={newChat} style={styles.circleBtn} accessibilityLabel="New chat">
         <Ionicons name="chatbubble-ellipses-outline" size={24} color="#f4f4f5" />
@@ -2157,17 +2433,9 @@ function AppShell() {
 
   const chatTopBar = (
     <View style={styles.refTopBar}>
-      <LinearGradient
-        colors={['rgba(0,0,0,0.88)', 'rgba(0,0,0,0)']}
-        style={StyleSheet.absoluteFill}
-        pointerEvents="none"
-      />
       <Pressable onPress={() => setDrawerOpen(true)} hitSlop={14} style={styles.circleBtn} accessibilityLabel="Open menu">
         <Ionicons name="reorder-two-outline" size={28} color={uiTheme.icon} />
       </Pressable>
-      <View style={styles.brandPicker}>
-        <Text style={[styles.brandTitle, { color: uiTheme.text }]}>SixMinds</Text>
-      </View>
       <View style={{ flex: 1 }} />
       <View style={[styles.topCapsule, { backgroundColor: 'transparent' }]}>
         <Pressable onPress={newChat} hitSlop={8} style={styles.capsuleIcon} accessibilityLabel="New chat">
@@ -2257,25 +2525,11 @@ function AppShell() {
 
   const renderComposerPill = (placeholder, isHome = false) => {
     const hasText = !!input.trim() || !!attachment;
-    if (recording) {
-      return (
-        <Animated.View style={[styles.recordingBar, { opacity: recBarAnim, transform: [{ translateY: recBarAnim.interpolate({ inputRange: [0, 1], outputRange: [10, 0] }) }, { scale: recBarAnim.interpolate({ inputRange: [0, 1], outputRange: [0.97, 1] }) }] }]}>
-          <View style={styles.recordingDot} />
-          <Text style={styles.recordingTime}>{`${Math.floor(recSeconds / 60)}:${String(recSeconds % 60).padStart(2, '0')}`}</Text>
-          <View style={{ flex: 1, alignItems: 'flex-start' }}>
-            <RecordingBars level={meterLevel} />
-          </View>
-          <Pressable onPress={() => stopRecording(false)} hitSlop={10} accessibilityLabel="Discard recording" style={styles.recordingCancelBtn}>
-            <Ionicons name="trash-outline" size={20} color="#f87171" />
-          </Pressable>
-          <Pressable onPress={() => stopRecording(true)} onPressIn={sendBtnIn} onPressOut={sendBtnOut} accessibilityLabel="Send voice message" style={styles.recordingSendBtn}>
-            <Animated.View style={{ transform: [{ scale: sendBtnScale }] }}>
-              <Ionicons name="arrow-up" size={21} color="#ffffff" />
-            </Animated.View>
-          </Pressable>
-        </Animated.View>
-      );
-    }
+    // NOTE: recording must NOT replace the composer (the old early-return
+    // unmounted the TextInput, so tapping the voice icon made the message
+    // box disappear and lose focus). Instead the recording strip renders
+    // above the pill and the pill itself stays mounted; only its right-hand
+    // buttons switch to discard/send while recording.
     return (
       <View>
         {modeMenu}
@@ -2291,6 +2545,22 @@ function AppShell() {
           </View>
         )}
         {attachChip}
+        {recording && (
+          <Animated.View style={[styles.recordingBar, { marginBottom: 8, opacity: recBarAnim, transform: [{ translateY: recBarAnim.interpolate({ inputRange: [0, 1], outputRange: [10, 0] }) }, { scale: recBarAnim.interpolate({ inputRange: [0, 1], outputRange: [0.97, 1] }) }] }]}>
+            <View style={styles.recordingDot} />
+            <Text style={styles.recordingTime}>{`${Math.floor(recSeconds / 60)}:${String(recSeconds % 60).padStart(2, '0')}`}</Text>
+            <View style={{ flex: 1, alignItems: 'flex-start' }}>
+              <RecordingBars level={meterLevel} />
+            </View>
+          </Animated.View>
+        )}
+        {dictating && (
+          <View style={[styles.recordingBar, { marginBottom: 8 }]}>
+            <View style={styles.recordingDot} />
+            <Text style={styles.recordingTime}>Listening…</Text>
+            <Text style={{ flex: 1, color: uiTheme.sub, fontSize: 13 }} numberOfLines={1}>speak now — tap the square when done</Text>
+          </View>
+        )}
         <View style={[
           styles.composerPill,
           { backgroundColor: uiTheme.card, borderColor: uiTheme.divider },
@@ -2312,13 +2582,27 @@ function AppShell() {
             placeholderTextColor={uiTheme.sub}
             multiline
             style={[styles.pillInput, { color: uiTheme.text }]}
-            onFocus={() => { if (recording) stopRecording(false); }}
-            onSubmitEditing={(e) => { if (!e.nativeEvent.shiftKey) send(); }}
+            onSubmitEditing={(e) => { if (!e.nativeEvent.shiftKey) { if (dictationRef.current) stopDictation(); send(); } }}
           />
-          {hasText ? (
+          {recording ? (
             <>
-              <Pressable onPress={() => { stopListening(); startRecording(); }} hitSlop={8} style={styles.pillMic} accessibilityLabel="Record voice message">
-                <Ionicons name="mic-outline" size={24} color="#f4f4f5" />
+              <Pressable onPress={() => stopRecording(false)} hitSlop={10} accessibilityLabel="Discard recording" style={styles.recordingCancelBtn}>
+                <Ionicons name="trash-outline" size={20} color="#f87171" />
+              </Pressable>
+              <Pressable onPress={() => stopRecording(true)} onPressIn={sendBtnIn} onPressOut={sendBtnOut} accessibilityLabel="Send voice message" style={styles.recordingSendBtn}>
+                <Animated.View style={{ transform: [{ scale: sendBtnScale }] }}>
+                  <Ionicons name="arrow-up" size={21} color="#ffffff" />
+                </Animated.View>
+              </Pressable>
+            </>
+          ) : dictating ? (
+            <Pressable onPress={stopDictation} accessibilityLabel="Stop dictation" style={[styles.pillVoiceBtn, styles.pillStopBtn]}>
+              <Ionicons name="square" size={18} color="#ffffff" />
+            </Pressable>
+          ) : hasText ? (
+            <>
+              <Pressable onPress={onMicTap} onLongPress={() => { stopListening(); startRecording(); }} hitSlop={8} style={styles.pillMic} accessibilityLabel={srAvailable === false ? 'Record voice message' : 'Dictate message'}>
+                <Ionicons name="mic-outline" size={24} color={uiTheme.icon} />
               </Pressable>
               <Pressable
                 onPress={() => send()}
@@ -2340,11 +2624,11 @@ function AppShell() {
             <Pressable
               onPress={() => {
                 if (busy) { send(); return; }
-                stopListening();
-                startRecording();
+                onMicTap();
               }}
+              onLongPress={() => { stopListening(); startRecording(); }}
               style={[styles.pillVoiceBtn, styles.pillIdleBtn]}
-              accessibilityLabel={busy ? 'Stop' : 'Record voice message'}
+              accessibilityLabel={busy ? 'Stop' : (srAvailable === false ? 'Record voice message' : 'Dictate message')}
             >
               <Ionicons
                 name={busy ? 'square' : 'mic-outline'}
@@ -2375,7 +2659,7 @@ function AppShell() {
         />
         <SafeAreaView style={{ flex: 1 }} edges={['top', 'left', 'right', 'bottom']}>
           {homeTopBar}
-          <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
+          <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }}>
             <ScrollView contentContainerStyle={styles.homeScroll} keyboardShouldPersistTaps="handled">
               <View style={styles.homeHero}>
                 <LixSpark size={78} />
@@ -2857,6 +3141,7 @@ function AppShell() {
                 streaming={!!m.streaming}
                 light={isLightTheme}
                 onEditCode={(code) => { setInput(code); focusComposer(); }}
+                onPreviewHtml={(html, title) => setHtmlPreview({ html, title })}
                 onSuggestion={(suggestion) => { if (!busy) send(suggestion, { modeOverride: 'chat' }); else { setInput(suggestion); focusComposer(); } }}
               />
             )}
@@ -2905,6 +3190,9 @@ function AppShell() {
                   onEdit={() => { setInput(m.text); focusComposer(); }}
                   onRegenerate={regenerateLast}
                   speechRate={speechRate}
+                  onFeedback={(rating) => { if (Ai.getToken()) Ai.apiFeedbackSubmit({ kind: 'rating', rating, conversationId: activeId, messageId: m.id }).catch(() => {}); }}
+                  onTeach={() => openTeachModal('teach', activeId, m.id)}
+                  onCorrect={() => openTeachModal('correct', activeId, m.id)}
                 />
                 <Text style={styles.aiCaption}>SixMinds is AI and can make mistakes.</Text>
               </>
@@ -2922,39 +3210,52 @@ function AppShell() {
   };
 
   const renderChat = () => (
-    <SafeAreaView {...edgeSwipePan.panHandlers} style={[styles.screen, { backgroundColor: uiTheme.bg }]} edges={['top', 'left', 'right', 'bottom']}>
-      <LinearGradient colors={bgGradient} locations={[0, 0.54, 0.72, 0.9, 1]} style={StyleSheet.absoluteFill} pointerEvents="none" />
-      {busy && (mode === 'image' || /generate_image|editing image|generating.*image|creating.*(png|jpg|image)|artwork|illustration|photo/i.test(busyLabel)) ? (
-        <GenerationOverlay
-          colors={bgGradient}
-          format={/png/i.test(busyLabel) ? 'PNG' : 'JPG'}
-          subject={pendingImgSubject}
-          onStop={() => stopBusy(activeId)}
-        />
-      ) : null}
-      <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
-        {chatTopBar}
+    <SafeAreaView {...edgeSwipePan.panHandlers} style={[styles.screen, { backgroundColor: uiTheme.bg }]} edges={['left', 'right', 'bottom']}>
+      <ChatDoodleBackground light={isLightTheme} />
+      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }}>
         <ScrollView
           ref={chatScrollRef}
-          contentContainerStyle={styles.chatContent}
+          style={{ flex: 1 }}
+          contentContainerStyle={[styles.chatContent, { paddingTop: insets.top + 68, paddingBottom: 24 }]}
           keyboardShouldPersistTaps="handled"
           onContentSizeChange={() => { if (chatScrollRef.current) chatScrollRef.current.scrollToEnd({ animated: false }); }}
         >
           <View style={styles.chatColumn}>
             {messages.length > 0 ? messages.map(renderMessage) : null}
 
-            {busy && (mode === 'image' || /generate_image|editing image|generating.*image|creating.*(png|jpg|image)|artwork|illustration|photo/i.test(busyLabel)) ? (
-              <View style={styles.assistantBlock}>
-                {/* Full-screen GenerationOverlay handles the image wait UI */}
-              </View>
-            ) : busy && !messages.some((mm) => mm && mm.streaming && String(mm.text || '').trim()) ? (
+            {busy && !messages.some((mm) => mm && mm.streaming && String(mm.text || '').trim()) ? (
               mode === 'think' ? (
                 <View style={styles.assistantBlock}>
                   <ThinkingTimeline label={busyLabel} light={isLightTheme} />
                 </View>
               ) : (
-                <View style={[styles.assistantBlock, { flexDirection: 'row', alignItems: 'center' }]}>
+                <View style={[styles.assistantBlock, { alignItems: 'flex-start', gap: 8 }]}>
                   <WorkingLoader light={isLightTheme} size={30} />
+                  <View style={{ gap: 5, marginTop: 2 }}>
+                    {activeBusySteps.map((step, si) => {
+                      const isCurrent = si === activeBusySteps.length - 1;
+                      return (
+                        <FadeInMessage key={`${si}-${step}`} style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+                          {isCurrent ? (
+                            <View style={{ width: 7, height: 7, borderRadius: 99, backgroundColor: '#60a5fa', marginLeft: 3, marginRight: 2 }} />
+                          ) : (
+                            <Ionicons name="checkmark-circle" size={13} color="#4ade80" />
+                          )}
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              fontWeight: isCurrent ? '600' : '400',
+                              color: isCurrent ? uiTheme.text : uiTheme.sub,
+                              opacity: isCurrent ? 1 : 0.78,
+                            }}
+                            numberOfLines={1}
+                          >
+                            {step}
+                          </Text>
+                        </FadeInMessage>
+                      );
+                    })}
+                  </View>
                 </View>
               )
             ) : null}
@@ -2963,54 +3264,20 @@ function AppShell() {
 
         
 
+        <View style={{ position: 'absolute', top: 0, left: 0, right: 0, zIndex: 10, paddingTop: insets.top }} pointerEvents="box-none">
+          <LinearGradient
+            colors={isLightTheme
+              ? ['rgba(255,255,255,0.72)', 'rgba(255,255,255,0.34)', 'rgba(255,255,255,0)']
+              : ['rgba(0,0,0,0.58)', 'rgba(0,0,0,0.24)', 'rgba(0,0,0,0)']}
+            locations={[0, 0.55, 1]}
+            style={StyleSheet.absoluteFill}
+            pointerEvents="none"
+          />
+          {chatTopBar}
+        </View>
+
         <View style={styles.chatComposerWrap}>
           <View style={styles.chatColumn}>
-            {(() => {
-              const chatPct = usage && usage.percent && typeof usage.percent.chat === 'number' ? usage.percent.chat : 0;
-              const imgPct = usage && usage.percent && typeof usage.percent.image === 'number' ? usage.percent.image : 0;
-              const maxPct = Math.max(chatPct, imgPct);
-              const hitLimit = maxPct >= 100;
-              const almostLimit = maxPct >= 80 && maxPct < 100;
-              if (!hitLimit && !almostLimit) return null;
-              return (
-                <PopCard
-                  style={{
-                    marginBottom: 10,
-                    padding: 16,
-                    borderRadius: 22,
-                    backgroundColor: '#1c1c1e',
-                    borderWidth: 0,
-                    gap: 10,
-                    overflow: 'hidden',
-                  }}
-                >
-                  <LinearGradient colors={chartGradient} locations={chartGradientLocs} style={StyleSheet.absoluteFill} pointerEvents="none" />
-                  <View style={{ gap: 2 }}>
-                    <Text style={{ fontSize: 15.5, fontWeight: '700', color: '#f4f4f5' }}>
-                      {hitLimit ? 'Limit reached' : `${Math.round(maxPct)}% of limit used`}
-                    </Text>
-                    <Text style={{ fontSize: 13, color: '#a1a1aa' }}>
-                      {hitLimit ? 'You can send again tomorrow, or now with Starter.' : 'Continue seamlessly with higher limits.'}
-                    </Text>
-                  </View>
-                  <Pressable
-                    onPress={() => openUpgradeSheet('starter')}
-                    style={{
-                      backgroundColor: '#f4f4f5',
-                      paddingVertical: 12,
-                      borderRadius: 999,
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }}
-                  >
-                    <Text style={{ fontSize: 14, fontWeight: '700', color: '#09090b' }}>Upgrade for USD 4.99/month</Text>
-                  </Pressable>
-                  <Text style={{ fontSize: 11.5, color: '#8e8e93', textAlign: 'center', marginTop: -2 }}>
-                    Billed monthly
-                  </Text>
-                </PopCard>
-              );
-            })()}
             {editingMsg ? (
               <View style={{
                 flexDirection: 'row',
@@ -3057,6 +3324,7 @@ function AppShell() {
             <Ionicons name="chatbubble-ellipses-outline" size={20} color="#f4f4f5" />
           </Pressable>
         </View>
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={styles.voiceContent} keyboardShouldPersistTaps="handled">
           <Text style={[styles.voiceSub, { color: listening ? '#60a5fa' : '#a1a1aa' }]}>
             {listening ? 'Listening… speak now' : 'Tap the orb or mic to start speaking'}
@@ -3102,6 +3370,7 @@ function AppShell() {
           </Pressable>
         </View>
         <Text style={styles.voiceFoot}>{transcript.trim() ? 'Tap Send to ask SixMinds' : 'Voice rate: ' + speechRate.toFixed(2) + 'x · Auto-read ' + (autoSpeakReplies ? 'On' : 'Off')}</Text>
+        </KeyboardAvoidingView>
       </SafeAreaView>
     </View>
   );
@@ -3361,7 +3630,7 @@ function AppShell() {
 
     return (
       <View style={[styles.homeRoot, { backgroundColor: uiTheme.bg }]}>
-        <LinearGradient colors={bgGradient} locations={[0, 0.54, 0.72, 0.9, 1]} style={StyleSheet.absoluteFill} pointerEvents="none" />>
+        <LinearGradient colors={bgGradient} locations={[0, 0.54, 0.72, 0.9, 1]} style={StyleSheet.absoluteFill} pointerEvents="none" />
         <LinearGradient
           colors={bizGradient}
           locations={[0, 0.45, 0.72, 0.88, 1]}
@@ -3391,7 +3660,7 @@ function AppShell() {
             </Pressable>
           </View>
 
-          <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
+          <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }}>
             <ScrollView
               contentContainerStyle={{ paddingBottom: 24, paddingTop: 10 }}
               showsVerticalScrollIndicator={false}
@@ -3821,7 +4090,7 @@ function AppShell() {
 
     return (
       <View style={[styles.homeRoot, { backgroundColor: uiTheme.bg }]}>
-        <LinearGradient colors={bgGradient} locations={[0, 0.54, 0.72, 0.9, 1]} style={StyleSheet.absoluteFill} pointerEvents="none" />>
+        <LinearGradient colors={bgGradient} locations={[0, 0.54, 0.72, 0.9, 1]} style={StyleSheet.absoluteFill} pointerEvents="none" />
         <SafeAreaView style={{ flex: 1 }} edges={['top', 'left', 'right', 'bottom']}>
           <View style={styles.refTopBar}>
             <Pressable
@@ -3839,7 +4108,7 @@ function AppShell() {
           </View>
 
           <KeyboardAvoidingView
-            behavior="padding"
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
             style={{ flex: 1 }}
             keyboardVerticalOffset={Platform.OS === 'ios' ? 8 : 0}
           >
@@ -4110,6 +4379,38 @@ function AppShell() {
                   </Pressable>
                 )}
               </PopCard>
+
+              {!!user && (
+                <PopCard style={[styles.proCard, { backgroundColor: uiTheme.card, borderColor: uiTheme.divider }]}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <Text style={[styles.proTitle, { color: uiTheme.text }]}>Payment history</Text>
+                    <Pressable onPress={loadPaymentHistory} hitSlop={10}>
+                      <Text style={{ fontSize: 12.5, fontWeight: '700', color: '#60a5fa' }}>{paymentHistoryBusy ? 'Loading…' : 'Refresh'}</Text>
+                    </Pressable>
+                  </View>
+                  {paymentHistory.length === 0 ? (
+                    <Text style={[styles.proSub, { color: uiTheme.sub }]}>
+                      {paymentHistoryBusy ? 'Loading your transactions…' : 'No payments yet.'}
+                    </Text>
+                  ) : (
+                    <View style={{ gap: 8, marginTop: 4 }}>
+                      {paymentHistory.slice(0, 10).map((item) => (
+                        <View key={item.reference} style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 8, borderTopWidth: 1, borderTopColor: isLightTheme ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.07)' }}>
+                          <View style={{ flex: 1, paddingRight: 8 }}>
+                            <Text style={{ fontSize: 14, fontWeight: '700', color: uiTheme.text }}>{`${item.planLabel} · $${Number(item.amountUsd || 0).toFixed(2)}`}</Text>
+                            <Text style={{ fontSize: 12, color: uiTheme.sub }} numberOfLines={1}>{`${String(item.method || '').toUpperCase()} · ${String(item.createdAt || '').slice(0, 10)} · ${item.reference}`}</Text>
+                          </View>
+                          <View style={{ paddingHorizontal: 10, paddingVertical: 4, borderRadius: 999, backgroundColor: item.paid ? 'rgba(74,222,128,0.16)' : item.state === 'failed' ? 'rgba(248,113,113,0.16)' : 'rgba(251,191,36,0.16)' }}>
+                            <Text style={{ fontSize: 11.5, fontWeight: '700', color: item.paid ? '#4ade80' : item.state === 'failed' ? '#f87171' : '#fbbf24' }}>
+                              {item.paid ? 'Paid' : item.state === 'failed' ? 'Failed' : 'Pending'}
+                            </Text>
+                          </View>
+                        </View>
+                      ))}
+                    </View>
+                  )}
+                </PopCard>
+              )}
             </ScrollView>
           </KeyboardAvoidingView>
         </SafeAreaView>
@@ -4623,15 +4924,51 @@ function AppShell() {
       fetch(`${Ai.getBaseUrl()}/api/conversations/${encodeURIComponent(conv.id)}`, {
         method: 'PUT',
         headers: { 'X-Auth-Token': Ai.getToken(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: conv.title, messages: conv.messages || [], pinned: nextPinned, createdAt: conv.createdAt, updatedAt: now }),
+        body: JSON.stringify({ title: conv.title, messages: conv.messages || [], pinned: nextPinned, archived: !!conv.archived, createdAt: conv.createdAt, updatedAt: now }),
       }).catch(() => {});
     }
+  };
+
+  const toggleArchiveConversation = (conv) => {
+    const nextArchived = !conv.archived;
+    const now = Date.now();
+    setConversations((prev) => prev.map((c) => (c.id === conv.id ? { ...c, archived: nextArchived, updatedAt: now } : c)));
+    if (nextArchived && activeId === conv.id) {
+      setActiveId(null);
+      setView('home');
+    }
+    if (Ai.getToken()) {
+      fetch(`${Ai.getBaseUrl()}/api/conversations/${encodeURIComponent(conv.id)}`, {
+        method: 'PUT',
+        headers: { 'X-Auth-Token': Ai.getToken(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: conv.title, messages: conv.messages || [], pinned: !!conv.pinned, archived: nextArchived, createdAt: conv.createdAt, updatedAt: now }),
+      }).catch(() => {});
+    }
+  };
+
+  const submitRenameConversation = () => {
+    if (!renameConvModal) return;
+    const nextTitle = String(renameConvModal.title || '').trim().slice(0, 140);
+    if (!nextTitle) return;
+    const conv = conversations.find((c) => c.id === renameConvModal.id);
+    const now = Date.now();
+    setConversations((prev) => prev.map((c) => (c.id === renameConvModal.id ? { ...c, title: nextTitle, updatedAt: now } : c)));
+    if (conv && Ai.getToken()) {
+      fetch(`${Ai.getBaseUrl()}/api/conversations/${encodeURIComponent(conv.id)}`, {
+        method: 'PUT',
+        headers: { 'X-Auth-Token': Ai.getToken(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: nextTitle, messages: conv.messages || [], pinned: !!conv.pinned, archived: !!conv.archived, createdAt: conv.createdAt, updatedAt: now }),
+      }).catch(() => {});
+    }
+    setRenameConvModal(null);
   };
 
   const openConversationActions = (conv) => {
     Alert.alert(conv.title || 'Chat', 'Choose an action for this conversation', [
       { text: 'Cancel', style: 'cancel' },
+      { text: 'Rename', onPress: () => setRenameConvModal({ id: conv.id, title: conv.title || '' }) },
       { text: conv.pinned ? 'Unpin chat' : 'Pin to top', onPress: () => togglePinConversation(conv) },
+      { text: conv.archived ? 'Unarchive chat' : 'Archive chat', onPress: () => toggleArchiveConversation(conv) },
       { text: 'Delete', style: 'destructive', onPress: () => deleteConversation(conv.id) },
     ]);
   };
@@ -4987,6 +5324,8 @@ function AppShell() {
       storage: 'Storage',
       connectors: 'Connected apps',
       memory: 'Memory',
+      learning: 'Learning',
+      devconsole: 'Developer Console',
     };
     const avatarPalette = [
       { id: '#1f3b8f', label: 'Royal Blue' },
@@ -4998,7 +5337,6 @@ function AppShell() {
     ];
     return (
       <SafeAreaView style={[styles.settingsSheetRoot, isLightTheme && { backgroundColor: '#f2f2f4' }]} edges={['top', 'left', 'right', 'bottom']}>
-        <LinearGradient colors={bgGradient} locations={[0, 0.54, 0.72, 0.9, 1]} style={StyleSheet.absoluteFill} pointerEvents="none" />
         <View style={styles.setRefHeader}>
           <Pressable
             onPress={() => {
@@ -5168,6 +5506,17 @@ function AppShell() {
                 <Ionicons name="chevron-forward" size={18} color="#71717a" />
               </Pressable>
 
+              {!!user?.isAdmin && (
+                <Pressable
+                  onPress={() => { setSettingsSub('devconsole'); refreshEval(); refreshKnowledge(); }}
+                  style={{ flexDirection: 'row', alignItems: 'center', gap: 14, backgroundColor: '#17171a', borderRadius: 22, paddingHorizontal: 18, paddingVertical: 15, borderWidth: 0 }}
+                >
+                  <Ionicons name="construct-outline" size={21} color="#60a5fa" />
+                  <Text style={{ flex: 1, fontSize: 15.5, fontWeight: '500', color: '#f4f4f5' }}>Developer Console</Text>
+                  <Ionicons name="chevron-forward" size={18} color="#71717a" />
+                </Pressable>
+              )}
+
               {/* Log Out Card */}
               <Pressable
                 onPress={doLogout}
@@ -5194,7 +5543,8 @@ function AppShell() {
               {settingsRow('flash-outline', 'Task settings', { value: defaultTaskMode, onPress: () => setSettingsSub('tasks') })}
               {settingsRow('image-outline', 'Media', { value: mediaAspect, onPress: () => setSettingsSub('media') })}
               {settingsRow('apps-outline', 'Connected apps', { onPress: () => setSettingsSub('connectors') })}
-              {settingsRow('sparkles-outline', 'Memory', { value: storedMemories.length ? `${storedMemories.length} saved` : undefined, onPress: () => { refreshStoredMemories(); setSettingsSub('memory'); }, last: true })}
+              {settingsRow('sparkles-outline', 'Memory', { value: storedMemories.length ? `${storedMemories.length} saved` : undefined, onPress: () => { refreshStoredMemories(); setSettingsSub('memory'); } })}
+              {settingsRow('school-outline', 'Learning', { value: knowledgeItems.length ? `${knowledgeItems.length} taught` : undefined, onPress: () => { refreshKnowledge(); setSettingsSub('learning'); }, last: true })}
             </View>
           )}
 
@@ -5237,6 +5587,256 @@ function AppShell() {
               )}
             </View>
           )}
+
+          {settingsSub === 'learning' && (
+            <View style={{ gap: 14 }}>
+              <Text style={{ fontSize: 13.5, lineHeight: 19, color: uiTheme.sub, paddingHorizontal: 2 }}>
+                Teach SixMinds things it should remember for you. Personal items are only ever used for your account. Shared items stay private until an administrator verifies them — contact details, passwords and keys are never saved here.
+              </Text>
+              <View style={styles.setRefGroup}>
+                <View style={{ padding: 16, gap: 10 }}>
+                  <TextInput
+                    value={teachDraft}
+                    onChangeText={setTeachDraft}
+                    placeholder="e.g. Learn this: our workshop venue is the Celebration Centre"
+                    placeholderTextColor={uiTheme.sub}
+                    multiline
+                    style={[styles.authField, { minHeight: 84, textAlignVertical: 'top', backgroundColor: uiTheme.cardAlt, color: uiTheme.text, borderRadius: 16, marginTop: 0 }]}
+                  />
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    {['personal', 'shared'].map((sc) => (
+                      <Pressable key={sc} onPress={() => setTeachScope(sc)} style={{ paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999, backgroundColor: teachScope === sc ? '#1f3b8f' : 'rgba(255,255,255,0.08)' }}>
+                        <Text style={{ color: '#ffffff', fontSize: 13, fontWeight: '600' }}>{sc === 'personal' ? 'Just for me' : 'Share with everyone'}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                  <Pressable
+                    disabled={knowledgeBusy}
+                    onPress={async () => {
+                      const t = teachDraft.trim();
+                      if (t.length < 3) { Alert.alert('SixMinds', 'Write a short statement first.'); return; }
+                      setKnowledgeBusy(true);
+                      try {
+                        await Ai.apiKnowledgeCreate(t, teachScope);
+                        setTeachDraft(''); refreshKnowledge();
+                        Alert.alert('Saved', teachScope === 'shared' ? 'Submitted for admin verification. It stays private until verified.' : 'SixMinds will remember this for you.');
+                      } catch (e) { Alert.alert('Could not save', (e && e.message) || 'Is the server running and are you signed in?'); }
+                      finally { setKnowledgeBusy(false); }
+                    }}
+                    style={[styles.primaryBtn, knowledgeBusy && { opacity: 0.6 }]}
+                  >
+                    <Text style={styles.primaryBtnTxt}>{knowledgeBusy ? 'Saving…' : 'Teach SixMinds'}</Text>
+                  </Pressable>
+                </View>
+              </View>
+              {knowledgeItems.length === 0 ? (
+                <View style={styles.setRefGroup}>
+                  <Text style={{ fontSize: 14, color: uiTheme.sub, padding: 16 }}>Nothing taught yet. Use the box above, praise/correct answers with 👍/👎, or say “Remember this: …” in chat.</Text>
+                </View>
+              ) : (
+                <View style={styles.setRefGroup}>
+                  {knowledgeItems.map((k, idx) => (
+                    <View key={k.id} style={[styles.setRefRow, idx < knowledgeItems.length - 1 && styles.setRefDivider]}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.setRefRowLabel, { fontSize: 13.5, lineHeight: 18 }]}>{k.originalText}</Text>
+                        <Text style={{ fontSize: 11.5, color: uiTheme.sub, marginTop: 2 }}>{`${k.category} · ${k.scope} · ${k.verificationStatus}${k.version > 1 ? ` · v${k.version}` : ''}${k.useCount ? ` · used ${k.useCount}×` : ''}`}</Text>
+                      </View>
+                      {!!user?.isAdmin && k.verificationStatus === 'pending_review' && (
+                        <>
+                          <Pressable hitSlop={8} accessibilityLabel="Verify shared knowledge" onPress={async () => { try { await Ai.apiKnowledgeVerify(k.id, 'verified'); refreshKnowledge(); } catch (e) { Alert.alert('SixMinds', (e && e.message) || 'Could not verify.'); } }}>
+                            <Ionicons name="checkmark-circle-outline" size={20} color="#4ade80" />
+                          </Pressable>
+                          <Pressable hitSlop={8} accessibilityLabel="Reject shared knowledge" onPress={async () => { try { await Ai.apiKnowledgeVerify(k.id, 'rejected'); refreshKnowledge(); } catch (e) { Alert.alert('SixMinds', (e && e.message) || 'Could not reject.'); } }}>
+                            <Ionicons name="close-circle-outline" size={20} color="#f87171" />
+                          </Pressable>
+                        </>
+                      )}
+                      <Pressable hitSlop={10} accessibilityLabel="Delete knowledge" onPress={async () => { try { await Ai.apiKnowledgeDelete(k.id); refreshKnowledge(); } catch (e) { Alert.alert('SixMinds', (e && e.message) || 'Could not delete.'); } }}>
+                        <Ionicons name="trash-outline" size={19} color="#f87171" />
+                      </Pressable>
+                    </View>
+                  ))}
+                </View>
+              )}
+              <Text style={{ fontSize: 12, lineHeight: 17, color: uiTheme.sub, paddingHorizontal: 2 }}>
+On-device Memory is separate and never leaves this phone. Server learning stores only statements without contact details or secrets, and corrections replace older entries instead of duplicating them. <Text style={{ color: '#60a5fa', fontWeight: '600' }}>Knowledge automatically appears in all your chats</Text>.
+</Text>
+            </View>
+          )}
+
+          {settingsSub === 'devconsole' && (() => {
+            const totalKnowledge = evalReport ? Object.values(evalReport.counts.knowledgeByScope || {}).reduce((a, b) => a + b, 0) : 0;
+            const pendingShared = knowledgeItems.filter((k) => k.scope === 'shared' && k.verificationStatus === 'pending_review');
+            const taskBtn = (label, color) => ({ paddingHorizontal: 12, paddingVertical: 7, borderRadius: 999, backgroundColor: color });
+            return (
+              <View style={{ gap: 14 }}>
+                <Text style={{ fontSize: 13.5, lineHeight: 19, color: uiTheme.sub, paddingHorizontal: 2 }}>
+                  Learning progress (knowledge, corrections, feedback) is shown separately from software improvements (tasks). Tasks are proposals from real feedback patterns — nothing changes in the app until a developer builds and ships it.
+                </Text>
+                {!!evalErr && (
+                  <View style={styles.setRefGroup}>
+                    <Text style={{ fontSize: 14, color: '#f87171', padding: 16 }}>{evalErr}</Text>
+                  </View>
+                )}
+                {evalBusy && !evalReport ? <ActivityIndicator size="small" color="#60a5fa" /> : null}
+                {!!adminOverview && (
+                  <View style={styles.setRefGroup}>
+                    <View style={{ padding: 16, gap: 8 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <Text style={{ fontSize: 14.5, fontWeight: '700', color: uiTheme.text }}>Platform health & AI spend</Text>
+                        <Text style={{ fontSize: 12, fontWeight: '700', color: adminOverview.budget?.killSwitchActive ? '#f87171' : '#4ade80' }}>
+                          {adminOverview.budget?.killSwitchActive ? 'KILL SWITCH ON' : 'AI ACTIVE'}
+                        </Text>
+                      </View>
+                      <Text style={{ fontSize: 13, color: uiTheme.sub }}>
+                        {`Users: ${adminOverview.totalUsers} · Requests today: ${adminOverview.requestsToday} · Month requests: ${adminOverview.tokensMonth?.requests || 0}`}
+                      </Text>
+                      <Text style={{ fontSize: 13, color: uiTheme.sub }}>
+                        {`Spend (${adminOverview.monthKey}): $${Number(adminOverview.budget?.spentMonthUsd || 0).toFixed(4)} / $${Number(adminOverview.budget?.globalBudgetUsd || 0).toFixed(2)} (${adminOverview.budget?.budgetUsedPercent || 0}%)`}
+                      </Text>
+                      <Text style={{ fontSize: 12.5, color: uiTheme.sub }}>
+                        {`Tokens: ${(adminOverview.tokensMonth?.inputTokens || 0).toLocaleString()} in · ${(adminOverview.tokensMonth?.outputTokens || 0).toLocaleString()} out`}
+                      </Text>
+                      {adminAlerts.length > 0 && (
+                        <Text style={{ fontSize: 12.5, color: '#fbbf24' }}>
+                          {`Latest alert: ${adminAlerts[0].threshold_pct}% budget threshold reached ($${Number(adminAlerts[0].spent_usd || 0).toFixed(4)})`}
+                        </Text>
+                      )}
+                      <Pressable
+                        disabled={adminBusy}
+                        onPress={() => {
+                          const next = !adminOverview.budget?.killSwitchActive;
+                          Alert.alert(
+                            next ? 'Enable AI Kill Switch?' : 'Disable AI Kill Switch?',
+                            next ? 'All AI chat, image, and generation requests will be paused immediately.' : 'AI requests will resume for all users.',
+                            [
+                              { text: 'Cancel', style: 'cancel' },
+                              {
+                                text: next ? 'Pause AI' : 'Resume AI',
+                                style: next ? 'destructive' : 'default',
+                                onPress: async () => {
+                                  setAdminBusy(true);
+                                  try {
+                                    await Ai.apiAdminKillSwitch(next);
+                                    await refreshEval();
+                                  } catch (e) { Alert.alert('Admin', (e && e.message) || 'Could not update kill switch.'); }
+                                  finally { setAdminBusy(false); }
+                                },
+                              },
+                            ]
+                          );
+                        }}
+                        style={{
+                          marginTop: 4,
+                          borderRadius: 999,
+                          paddingVertical: 10,
+                          alignItems: 'center',
+                          backgroundColor: adminOverview.budget?.killSwitchActive ? '#22c55e' : 'rgba(248,113,113,0.18)',
+                          borderWidth: 1,
+                          borderColor: adminOverview.budget?.killSwitchActive ? '#22c55e' : 'rgba(248,113,113,0.45)',
+                          opacity: adminBusy ? 0.6 : 1,
+                        }}
+                      >
+                        <Text style={{ fontSize: 13.5, fontWeight: '700', color: adminOverview.budget?.killSwitchActive ? '#000' : '#f87171' }}>
+                          {adminOverview.budget?.killSwitchActive ? 'Resume AI traffic' : 'Emergency kill switch'}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                )}
+                {!!evalReport && (
+                  <>
+                    <View style={styles.setRefGroup}>
+                      <View style={{ padding: 16, gap: 6 }}>
+                        <Text style={{ fontSize: 14.5, fontWeight: '700', color: uiTheme.text }}>Learning activity</Text>
+                        <Text style={{ fontSize: 13, color: uiTheme.sub }}>{`Knowledge entries: ${totalKnowledge} · Corrections: ${evalReport.counts.corrections} · Pending shared reviews: ${evalReport.counts.pendingShared}`}</Text>
+                        <Text style={{ fontSize: 13, color: uiTheme.sub }}>{`Feedback: ${evalReport.counts.feedbackPositive} positive · ${evalReport.counts.feedbackNegative} negative · ${evalReport.counts.feedbackProblems} reported problems`}</Text>
+                        <Text style={{ fontSize: 13, color: uiTheme.sub }}>{`Improvement tasks: ${evalReport.counts.tasksByStatus.proposed || 0} proposed · ${evalReport.counts.tasksByStatus.approved || 0} approved · ${evalReport.counts.tasksByStatus.done || 0} done`}</Text>
+                      </View>
+                    </View>
+                    <Pressable
+                      disabled={evalBusy}
+                      onPress={async () => {
+                        setEvalBusy(true);
+                        try {
+                          const r = await Ai.apiEvalSession();
+                          Alert.alert('Improvement session', r.created.length ? `${r.created.length} new task(s) proposed from recurring patterns.` : 'No new tasks — existing proposals already cover the current patterns.');
+                        } catch (e) { Alert.alert('SixMinds', (e && e.message) || 'Session failed.'); }
+                        finally { setEvalBusy(false); refreshEval(); }
+                      }}
+                      style={[styles.primaryBtn, evalBusy && { opacity: 0.6 }]}
+                    >
+                      <Text style={styles.primaryBtnTxt}>{evalBusy ? 'Running…' : 'Run improvement session'}</Text>
+                    </Pressable>
+                    <Text style={[styles.setSectionTitle, { color: uiTheme.text }]}>Detected weaknesses</Text>
+                    {evalReport.weaknesses.length === 0 ? (
+                      <View style={styles.setRefGroup}><Text style={{ fontSize: 14, color: uiTheme.sub, padding: 16 }}>No recurring weaknesses detected yet. They appear after repeated negative feedback, corrections or problem reports (a single rating never creates a task).</Text></View>
+                    ) : evalReport.weaknesses.map((w) => (
+                      <View key={w.key} style={styles.setRefGroup}>
+                        <View style={{ padding: 16, gap: 6 }}>
+                          <Text style={{ fontSize: 14.5, fontWeight: '700', color: uiTheme.text }}>{w.label}</Text>
+                          <Text style={{ fontSize: 12.5, color: uiTheme.sub }}>{`Evidence: ${w.evidenceCount} event(s)`}</Text>
+                          <Text style={{ fontSize: 13, lineHeight: 18, color: uiTheme.text }}>{`Likely cause: ${w.likelyCause}`}</Text>
+                          <Text style={{ fontSize: 13, lineHeight: 18, color: uiTheme.text }}>{`Proposed improvement: ${w.proposedImprovement}`}</Text>
+                          <Text style={{ fontSize: 12.5, lineHeight: 17, color: uiTheme.sub }}>{`Testing: ${w.testingRequirements}`}</Text>
+                          {(w.examples || []).map((ex, i) => (
+                            <Text key={i} style={{ fontSize: 12.5, lineHeight: 17, color: uiTheme.sub }}>{`“${ex}”`}</Text>
+                          ))}
+                        </View>
+                      </View>
+                    ))}
+                    <Text style={[styles.setSectionTitle, { color: uiTheme.text }]}>Improvement tasks</Text>
+                    {evalTasks.length === 0 ? (
+                      <View style={styles.setRefGroup}><Text style={{ fontSize: 14, color: uiTheme.sub, padding: 16 }}>No tasks yet. Run an improvement session after recurring patterns appear.</Text></View>
+                    ) : evalTasks.map((t) => (
+                      <View key={t.id} style={styles.setRefGroup}>
+                        <View style={{ padding: 16, gap: 8 }}>
+                          <Text style={{ fontSize: 14, fontWeight: '600', color: uiTheme.text }}>{t.title}</Text>
+                          <Text style={{ fontSize: 12.5, color: uiTheme.sub }}>{`${t.weaknessKey} · ${t.status}`}</Text>
+                          <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+                            {t.status === 'proposed' && (
+                              <Pressable onPress={async () => { try { await Ai.apiEvalTaskStatus(t.id, 'approved'); refreshEval(); } catch (e) { Alert.alert('SixMinds', (e && e.message) || 'Could not approve.'); } }} style={taskBtn('Approve', 'rgba(74,222,128,0.18)')}>
+                                <Text style={{ color: '#4ade80', fontSize: 13, fontWeight: '700' }}>Approve</Text>
+                              </Pressable>
+                            )}
+                            {t.status === 'approved' && (
+                              <Pressable onPress={async () => { try { await Ai.apiEvalTaskStatus(t.id, 'done'); refreshEval(); } catch (e) { Alert.alert('SixMinds', (e && e.message) || 'Could not update.'); } }} style={taskBtn('Done', 'rgba(96,165,250,0.18)')}>
+                                <Text style={{ color: '#60a5fa', fontSize: 13, fontWeight: '700' }}>Mark done</Text>
+                              </Pressable>
+                            )}
+                            {(t.status === 'proposed' || t.status === 'approved') && (
+                              <Pressable onPress={async () => { try { await Ai.apiEvalTaskStatus(t.id, 'rejected'); refreshEval(); } catch (e) { Alert.alert('SixMinds', (e && e.message) || 'Could not reject.'); } }} style={taskBtn('Reject', 'rgba(248,113,113,0.18)')}>
+                                <Text style={{ color: '#f87171', fontSize: 13, fontWeight: '700' }}>Reject</Text>
+                              </Pressable>
+                            )}
+                          </View>
+                        </View>
+                      </View>
+                    ))}
+                    <Text style={[styles.setSectionTitle, { color: uiTheme.text }]}>Shared knowledge awaiting verification</Text>
+                    {pendingShared.length === 0 ? (
+                      <View style={styles.setRefGroup}><Text style={{ fontSize: 14, color: uiTheme.sub, padding: 16 }}>None awaiting verification.</Text></View>
+                    ) : pendingShared.map((k) => (
+                      <View key={k.id} style={styles.setRefGroup}>
+                        <View style={{ padding: 16, gap: 8 }}>
+                          <Text style={{ fontSize: 13.5, lineHeight: 18, color: uiTheme.text }}>{k.originalText}</Text>
+                          <Text style={{ fontSize: 12, color: uiTheme.sub }}>{`${k.category} · submitted by user #${k.userId}`}</Text>
+                          <View style={{ flexDirection: 'row', gap: 8 }}>
+                            <Pressable onPress={async () => { try { await Ai.apiKnowledgeVerify(k.id, 'verified'); refreshKnowledge(); refreshEval(); } catch (e) { Alert.alert('SixMinds', (e && e.message) || 'Could not verify.'); } }} style={taskBtn('Verify', 'rgba(74,222,128,0.18)')}>
+                              <Text style={{ color: '#4ade80', fontSize: 13, fontWeight: '700' }}>Verify</Text>
+                            </Pressable>
+                            <Pressable onPress={async () => { try { await Ai.apiKnowledgeVerify(k.id, 'rejected'); refreshKnowledge(); refreshEval(); } catch (e) { Alert.alert('SixMinds', (e && e.message) || 'Could not reject.'); } }} style={taskBtn('Reject', 'rgba(248,113,113,0.18)')}>
+                              <Text style={{ color: '#f87171', fontSize: 13, fontWeight: '700' }}>Reject</Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                      </View>
+                    ))}
+                  </>
+                )}
+              </View>
+            );
+          })()}
 
           {settingsSub === 'storage' && (() => {
             const plan = String(usage?.plan || 'free').toLowerCase();
@@ -5598,12 +6198,22 @@ function AppShell() {
   const renderDrawer = () => {
     const q = drawerQuery.trim().toLowerCase();
     let filtered = conversations;
-    if (drawerFilter === 'images') {
-      filtered = filtered.filter((c) => (c.messages || []).some((m) => m.attachmentUri || (m.images && m.images.length)));
-    } else if (drawerFilter === 'docs') {
-      filtered = filtered.filter((c) => (c.messages || []).some((m) => /```|#{1,3}\s+/.test(String(m.text || ''))));
+    if (drawerFilter === 'archived') {
+      filtered = filtered.filter((c) => !!c.archived);
+    } else {
+      filtered = filtered.filter((c) => !c.archived);
+      if (drawerFilter === 'images') {
+        filtered = filtered.filter((c) => (c.messages || []).some((m) => m.attachmentUri || (m.images && m.images.length)));
+      } else if (drawerFilter === 'docs') {
+        filtered = filtered.filter((c) => (c.messages || []).some((m) => /```|#{1,3}\s+/.test(String(m.text || ''))));
+      }
     }
-    if (q) filtered = filtered.filter((c) => String(c.title || '').toLowerCase().includes(q));
+    if (q) {
+      filtered = filtered.filter((c) =>
+        String(c.title || '').toLowerCase().includes(q)
+        || (c.messages || []).some((m) => String(m.text || '').toLowerCase().includes(q))
+      );
+    }
     const navItems = [
       { icon: 'grid-outline', label: 'Library', onPress: () => { setDrawerOpen(false); setView('library'); } },
       { icon: 'extension-puzzle-outline', label: 'Customize', onPress: () => { setDrawerOpen(false); setCustomizeTab('discover'); setView('customize'); } },
@@ -5693,10 +6303,10 @@ function AppShell() {
 
             <View style={styles.refAllHeader}>
               <Text style={styles.refSectionLabel}>
-                {drawerFilter === 'all' ? 'All' : drawerFilter === 'images' ? 'Images only' : 'Docs & code'}
+                {drawerFilter === 'all' ? 'All' : drawerFilter === 'images' ? 'Images only' : drawerFilter === 'docs' ? 'Docs & code' : 'Archived'}
               </Text>
               <Pressable
-                onPress={() => setDrawerFilter((f) => (f === 'all' ? 'images' : f === 'images' ? 'docs' : 'all'))}
+                onPress={() => setDrawerFilter((f) => (f === 'all' ? 'images' : f === 'images' ? 'docs' : f === 'docs' ? 'archived' : 'all'))}
                 hitSlop={12}
                 accessibilityLabel="Filter conversations"
               >
@@ -5764,6 +6374,60 @@ function AppShell() {
 
   return (
     <View style={{ flex: 1 }}>
+      {/* Teach / Correct SixMinds from an assistant answer */}
+      <Modal
+        visible={!!teachModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => { if (!teachModalBusy) setTeachModal(null); }}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', padding: 20 }}
+        >
+          <PopCard
+            style={{
+              backgroundColor: uiTheme.card,
+              borderRadius: 24,
+              padding: 20,
+              gap: 12,
+              borderWidth: 0,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+              <Text style={{ fontSize: 18, fontWeight: '700', color: uiTheme.text }}>
+                {teachModal?.mode === 'correct' ? 'Correct this answer' : 'Teach SixMinds'}
+              </Text>
+              <Pressable onPress={() => { if (!teachModalBusy) setTeachModal(null); }} hitSlop={10} accessibilityLabel="Close">
+                <Ionicons name="close" size={20} color={uiTheme.sub} />
+              </Pressable>
+            </View>
+            <Text style={{ fontSize: 13, lineHeight: 18, color: uiTheme.sub }}>
+              {teachModal?.mode === 'correct'
+                ? 'Explain what was wrong and what is correct. This is saved as a correction for your account and replaces older conflicting knowledge.'
+                : 'Write what SixMinds should learn from this answer. It is saved to your personal knowledge and used in future replies.'}
+            </Text>
+            <TextInput
+              value={teachModalText}
+              onChangeText={setTeachModalText}
+              placeholder={teachModal?.mode === 'correct' ? 'The correct answer is…' : 'SixMinds should know that…'}
+              placeholderTextColor={uiTheme.sub}
+              multiline
+              style={[styles.authField, { minHeight: 110, textAlignVertical: 'top', backgroundColor: uiTheme.cardAlt, color: uiTheme.text, borderRadius: 16, marginTop: 0 }]}
+            />
+            {!!teachModalErr && <Text style={{ fontSize: 13, color: '#f87171' }}>{teachModalErr}</Text>}
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <Pressable onPress={() => { if (!teachModalBusy) setTeachModal(null); }} style={{ flex: 1, paddingVertical: 13, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.08)', alignItems: 'center' }}>
+                <Text style={{ fontSize: 14.5, fontWeight: '700', color: uiTheme.text }}>Cancel</Text>
+              </Pressable>
+              <Pressable onPress={submitTeachModal} disabled={teachModalBusy} style={{ flex: 1, paddingVertical: 13, borderRadius: 999, backgroundColor: '#1f3b8f', alignItems: 'center', opacity: teachModalBusy ? 0.6 : 1 }}>
+                <Text style={{ fontSize: 14.5, fontWeight: '700', color: '#ffffff' }}>{teachModalBusy ? 'Saving…' : 'Save'}</Text>
+              </Pressable>
+            </View>
+          </PopCard>
+        </KeyboardAvoidingView>
+      </Modal>
+
       {/* Link connector using user's own account credentials (encrypted on backend) */}
       <Modal
         visible={!!credModalItem}
@@ -6264,6 +6928,56 @@ function AppShell() {
           )}
         </Modal>
 
+        <Modal visible={!!htmlPreview} animationType="slide" onRequestClose={() => setHtmlPreview(null)}>
+          {!!htmlPreview && (
+            <View style={{ flex: 1, backgroundColor: uiTheme.bg }}>
+              <SafeAreaView style={{ flex: 1 }} edges={['top', 'left', 'right', 'bottom']}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 12, gap: 10 }}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontSize: 16, fontWeight: '700', color: uiTheme.text }} numberOfLines={1}>
+                      {htmlPreview.title || 'HTML Preview'}
+                    </Text>
+                    <Text style={{ fontSize: 12, color: uiTheme.sub }}>Sandboxed live preview</Text>
+                  </View>
+                  <Pressable onPress={() => setHtmlPreview(null)} hitSlop={10} accessibilityLabel="Close HTML preview" style={{ width: 40, height: 40, borderRadius: 20, backgroundColor: isLightTheme ? '#e8e8ec' : '#242426', alignItems: 'center', justifyContent: 'center' }}>
+                    <Ionicons name="close" size={20} color={uiTheme.icon} />
+                  </Pressable>
+                </View>
+                <WebView
+                  originWhitelist={['*']}
+                  source={{ html: htmlPreview.html }}
+                  style={{ flex: 1, backgroundColor: '#ffffff' }}
+                  javaScriptEnabled
+                />
+              </SafeAreaView>
+            </View>
+          )}
+        </Modal>
+
+        <Modal visible={!!renameConvModal} transparent animationType="fade" onRequestClose={() => setRenameConvModal(null)}>
+          <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.65)', justifyContent: 'center', padding: 24 }}>
+            <View style={{ backgroundColor: isLightTheme ? '#ffffff' : '#18181b', borderRadius: 20, padding: 20, gap: 14, borderWidth: 1, borderColor: isLightTheme ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.1)' }}>
+              <Text style={{ fontSize: 17, fontWeight: '700', color: uiTheme.text }}>Rename chat</Text>
+              <TextInput
+                value={renameConvModal?.title || ''}
+                onChangeText={(t) => setRenameConvModal((prev) => (prev ? { ...prev, title: t } : prev))}
+                placeholder="Chat title"
+                placeholderTextColor="#71717a"
+                autoFocus
+                style={{ backgroundColor: isLightTheme ? '#f4f4f5' : '#09090b', color: uiTheme.text, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 12, fontSize: 15 }}
+              />
+              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 10 }}>
+                <Pressable onPress={() => setRenameConvModal(null)} style={{ paddingHorizontal: 16, paddingVertical: 10, borderRadius: 999 }}>
+                  <Text style={{ color: uiTheme.sub, fontWeight: '600' }}>Cancel</Text>
+                </Pressable>
+                <Pressable onPress={submitRenameConversation} style={{ paddingHorizontal: 18, paddingVertical: 10, borderRadius: 999, backgroundColor: '#3b82f6' }}>
+                  <Text style={{ color: '#ffffff', fontWeight: '700' }}>Save</Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
+        </Modal>
+
         <Modal visible={!!lightbox} transparent animationType="fade" onRequestClose={() => setLightbox(null)}>
           <View style={styles.lightbox}>
             {!!lightbox && <Image source={{ uri: lightbox }} style={{ width: '100%', height: '100%' }} contentFit="contain" />}
@@ -6276,8 +6990,8 @@ function AppShell() {
   );
 }
 
-// First-run welcome page for new users — onboarding carousel like the reference:
-// Skip › top-right, visual mock up top, bold headline + pager dots, pill Continue.
+// First-run welcome page — slowly pulsing SixMinds logo up top (no mock
+// cards), rotating bold headline + pager dots, pill Continue.
 function WelcomeView({ onCreate, onSignIn }) {
   const { width, height } = useWindowDimensions();
   const [page, setPage] = useState(0);
@@ -6286,73 +7000,64 @@ function WelcomeView({ onCreate, onSignIn }) {
     const t = setTimeout(() => setPage((p) => (p + 1) % 3), 3200);
     return () => clearTimeout(t);
   }, [page]);
-  const mockW = Math.min(330, width - 56);
   const last = page === 2;
 
-  const composerMock = (
-    <View style={{ width: mockW, alignItems: 'center' }}>
-      <View style={[styles.mockCardBack, { transform: [{ rotate: '-7deg' }] }]} />
-      <View style={styles.mockCard}>
-        <Text style={styles.mockText}>Make a poster for my coffee shop and write the caption</Text>
-        <View style={styles.mockRow}>
-          <View style={styles.mockPlus}><Ionicons name="add" size={17} color="#ffffff" /></View>
-          <View style={styles.mockPill}><Text style={styles.mockPillTxt}>Auto</Text><Ionicons name="chevron-forward" size={12} color="#c9c9c9" /></View>
-          <View style={{ flex: 1 }} />
-          <View style={styles.mockSend}><Ionicons name="arrow-up" size={16} color="#000000" /></View>
-        </View>
-      </View>
-    </View>
-  );
+  // Slow logo pulse: gentle scale breath, ~3s per cycle.
+  const pulse = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulse, { toValue: 1.08, duration: 1500, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+        Animated.timing(pulse, { toValue: 1, duration: 1500, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+      ])
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [pulse]);
 
-  const stackMock = (
-    <View style={{ width: mockW, height: 210, alignItems: 'center', justifyContent: 'center' }}>
-      <View style={[styles.mockStackCard, { transform: [{ rotate: '-8deg' }], top: 8, backgroundColor: '#1c1c1c' }]} />
-      <View style={[styles.mockStackCard, { transform: [{ rotate: '6deg' }], top: 34, backgroundColor: '#222222' }]} />
-      <View style={[styles.mockStackCard, { transform: [{ rotate: '-2deg' }], top: 62, backgroundColor: '#2a2a2a' }]}>
-        <View style={styles.mockRow}>
-          <View style={styles.mockTile}><Ionicons name="image" size={22} color="#ffffff" /></View>
-          <View style={{ flex: 1, gap: 8 }}>
-            <View style={[styles.mockLine, { width: '72%' }]} />
-            <View style={[styles.mockLine, { width: '48%' }]} />
-          </View>
-          <Ionicons name="mic" size={20} color="#ffffff" />
-        </View>
-      </View>
-    </View>
-  );
+  // Swipe left/right anywhere on the welcome screen to move between pages
+  // faster than waiting for auto-slide or tapping Continue.
+  const swipePan = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponderCapture: (_evt, g) => Math.abs(g.dx) > 20 && Math.abs(g.dx) > Math.abs(g.dy) * 1.5,
+      onPanResponderRelease: (_evt, g) => {
+        if (g.dx <= -48) setPage((p) => (p + 1) % 3);
+        else if (g.dx >= 48) setPage((p) => (p === 0 ? 2 : p - 1));
+      },
+    })
+  ).current;
 
-  const gridMock = (
-    <View style={{ alignItems: 'center' }}>
-      <View style={styles.mockGrid}>
-        {['chat', 'image', 'mic', 'document-text', 'bulb', 'sparkles'].map((ic) => (
-          <View key={ic} style={styles.mockTileBig}>
-            {ic === 'chat' ? <ChatIcon size={36} /> : <Ionicons name={ic} size={26} color="#ffffff" />}
-          </View>
-        ))}
-      </View>
-      <View style={styles.mockBadge}><Text style={styles.mockBadgeTxt}>All in one place</Text></View>
-    </View>
-  );
-
-  const pages = [
-    { visual: composerMock, title: 'Chat, create and write with LIX' },
-    { visual: stackMock, title: 'Images, voice and ideas built in' },
-    { visual: gridMock, title: 'Everything you need: chat, images, voice and more…' },
+  const titles = [
+    'Chat, create and write with SixMinds',
+    'Images, voice and ideas built in',
+    'Everything you need: chat, images, voice and more…',
   ];
+  const logoSize = Math.min(200, width * 0.55);
 
   return (
     <SafeAreaView style={[styles.screen, { backgroundColor: '#000000' }]} edges={['top', 'left', 'right', 'bottom']}>
       <FrostedBg />
+      <View style={{ flex: 1 }} {...swipePan.panHandlers}>
       <View style={styles.welcomeTopRow}>
         <View style={{ width: 72 }} />
         <View style={{ width: 72 }} />
       </View>
 
-      <SlideIn key={'v' + page} style={styles.welcomeVisual}>{pages[page].visual}</SlideIn>
+      <View style={styles.welcomeVisual}>
+        <Animated.View style={{ transform: [{ scale: pulse }] }}>
+          <Image
+            source={require('./assets/6minds-logo.png')}
+            style={{ width: logoSize, height: logoSize }}
+            contentFit="contain"
+            accessibilityLabel="SixMinds logo"
+          />
+        </Animated.View>
+        <Text style={{ fontSize: 34, lineHeight: 40, fontWeight: '800', color: '#ffffff', marginTop: 6, letterSpacing: -0.5 }}>SixMinds</Text>
+      </View>
 
       <View style={styles.welcomeBottom}>
         <SlideIn key={'t' + page} fill={false}>
-          <Text style={styles.welcomeTitle}>{pages[page].title}</Text>
+          <Text style={styles.welcomeTitle}>{titles[page]}</Text>
         </SlideIn>
         <View style={styles.pagerDots}>
           {[0, 1, 2].map((i) => (
@@ -6365,9 +7070,9 @@ function WelcomeView({ onCreate, onSignIn }) {
         <Pressable onPress={onSignIn} hitSlop={10} style={{ alignSelf: 'center', marginTop: 16 }}>
           <Text style={styles.signInTxt}>I already have an account</Text>
         </Pressable>
-        <Text style={styles.welcomeFoot}>SixMinds by Bluebrands</Text>
       </View>
       <View style={{ height: Math.max(height * 0.012, 4) }} />
+      </View>
     </SafeAreaView>
   );
 }
@@ -6420,7 +7125,7 @@ function AuthView({ onBack, onDone, notice, initialTab }) {
           <View style={{ flex: 1 }} />
         </View>
 
-        <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }}>
           <ScrollView contentContainerStyle={styles.authModernScroll} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
             <View style={styles.authHero}>
               <LixSpark size={54} />
@@ -6625,7 +7330,7 @@ const styles = StyleSheet.create({
   attachName: { fontFamily: MONO, fontSize: 12.5, fontWeight: '700', color: '#f2f2f2', maxWidth: 190 },
 
   // Chat messages
-  chatContent: { paddingHorizontal: 22, paddingTop: 20, paddingBottom: 22 },
+  chatContent: { paddingHorizontal: 16, paddingTop: 76, paddingBottom: 118 },
   chatColumn: { width: '100%', maxWidth: 760, alignSelf: 'center' },
   chatComposerWrap: {
     paddingHorizontal: 12,
