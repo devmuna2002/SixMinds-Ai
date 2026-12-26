@@ -2,7 +2,8 @@
 // LIX -> "our AI system" (the Blubrands backend in ../server.js)
 //   • Auth:      POST /api/auth/login | /register, GET /api/auth/me, /api/usage
 //                (X-Auth-Token header, same token the website stores)
-//   • AI proxy:  /api/ai?target=gen&path=<upstream path>
+//   • AI proxy:  /api/ai?target=gen&up=<upstream path>  (?up= not ?path= —
+//     Vercel's catch-all injection overwrites a ?path= param on prod)
 //                - chat:  POST /v1/chat/completions  (model gpt-6-luna — handles all text & reasoning)
 //                         retry/fallback also routed through gpt-6-luna
 //                - image: GET  /image/<prompt>?model=...&width=..&height=..&seed=..
@@ -378,7 +379,7 @@ export async function aiFetch(path, options, target) {
   const pool = keyPool();
   let res = null;
   for (let i = 0; i < pool.length; i++) {
-    const proxyUrl = `${state.base}/api/ai?target=${target || 'gen'}&path=${encodeURIComponent(path)}`;
+    const proxyUrl = `${state.base}/api/ai?target=${target || 'gen'}&up=${encodeURIComponent(path)}`;
     const key = pool[(state.keyIndex + i) % pool.length];
     const headers = authHeaders(Object.assign({}, options.headers || {}, { Authorization: 'Bearer ' + key }));
     try {
@@ -1639,7 +1640,7 @@ export async function chat(messages, mode, signal, onDelta, systemHint) {
     .join('\n\n');
   const fallbackDeadline = makeDeadline(signal, 25000, 'chat fallback');
   try {
-    const res2 = await request(`${state.base}/api/ai?target=text&path=${encodeURIComponent('/openai')}`, {
+    const res2 = await request(`${state.base}/api/ai?target=text&up=${encodeURIComponent('/openai')}`, {
       method: 'POST', signal: fallbackDeadline.signal,
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ model: CHAT_MODEL, messages: [{ role: 'user', content: system + '\n\nRecent conversation:\n' + plain.slice(-5000) }] }),
@@ -1870,7 +1871,7 @@ export function capImagePrompt(prompt, maxChars = 6500) {
 // Native: expo-file-system downloadAsync -> local file URI.
 // Web: fetch blob -> object URL.
 async function downloadImage(path, headers, fileName, signal) {
-  const url = `${state.base}/api/ai?target=gen&path=${encodeURIComponent(path)}`;
+  const url = `${state.base}/api/ai?target=gen&up=${encodeURIComponent(path)}`;
   // Image providers can take longer than text, especially for flyer layouts.
   // Keep the client alive through the backend's 90s primary-provider timeout
   // and its fallback attempt instead of cancelling successful work at 35s.
